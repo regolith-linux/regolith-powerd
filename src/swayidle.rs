@@ -64,6 +64,7 @@ pub fn config(commands: &[Vec<String>]) -> String {
 )]
 trait SystemdManager {
     fn restart_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
+    fn stop_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
 }
 
 /// Start swayidle's unit, or restart it when it runs, through the systemd
@@ -74,6 +75,19 @@ pub async fn restart_unit() -> Result<(), Box<dyn Error>> {
     SystemdManagerProxy::new(&session)
         .await?
         .restart_unit(UNIT, "replace")
+        .await?;
+    Ok(())
+}
+
+/// Stop swayidle's unit through the systemd user manager, also cancelling a
+/// start that is waiting out its delay. Used while sway is away: a swayidle
+/// started then would only fail, or follow a sway that no longer answers.
+/// systemd stops it with SIGTERM, so it runs its pending resume commands.
+pub async fn stop_unit() -> Result<(), Box<dyn Error>> {
+    let session = zbus::Connection::session().await?;
+    SystemdManagerProxy::new(&session)
+        .await?
+        .stop_unit(UNIT, "replace")
         .await?;
     Ok(())
 }
@@ -115,6 +129,19 @@ where
         (self.restart)().await?;
         self.in_force = Some(config);
         Ok(true)
+    }
+}
+
+impl<R> Swayidle<R> {
+    /// Stop swayidle with `stop` ([`stop_unit`], or a stand-in in tests).
+    /// The next [`Swayidle::apply`] starts it again, even with the same
+    /// config.
+    pub async fn stop(
+        &mut self,
+        stop: impl Future<Output = Result<(), Box<dyn Error>>>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.in_force = None;
+        stop.await
     }
 }
 
@@ -274,6 +301,40 @@ mod tests {
         assert!(!apply("a\n", false));
         assert_eq!(restarts.get(), 2);
         assert_eq!(fs::read_to_string(&path).unwrap(), "a\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_swayidle_starts_again_with_the_same_config() {
+        let dir = test_dir("swayidle-stop");
+        let path = dir.join("swayidle.conf");
+        let restarts = Rc::new(Cell::new(0));
+        let fail = Rc::new(Cell::new(false));
+        let mut swayidle = Swayidle::new(path.clone(), stand_in(&restarts, &fail));
+        let context = glib::MainContext::new();
+
+        assert!(context
+            .block_on(swayidle.apply("a\n".to_string(), false))
+            .unwrap());
+        // Stopped, as when sway goes away.
+        context
+            .block_on(swayidle.stop(std::future::ready(Ok(()))))
+            .unwrap();
+        assert!(context
+            .block_on(swayidle.apply("a\n".to_string(), false))
+            .unwrap());
+        assert_eq!(restarts.get(), 2);
+        assert!(!context
+            .block_on(swayidle.apply("a\n".to_string(), false))
+            .unwrap());
+        // Even a failed stop counts: swayidle may be gone anyway.
+        assert!(context
+            .block_on(swayidle.stop(std::future::ready(Err("no systemd".into()))))
+            .is_err());
+        assert!(context
+            .block_on(swayidle.apply("a\n".to_string(), false))
+            .unwrap());
+        assert_eq!(restarts.get(), 3);
         fs::remove_dir_all(&dir).unwrap();
     }
 

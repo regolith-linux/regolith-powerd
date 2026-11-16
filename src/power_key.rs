@@ -29,6 +29,8 @@ use glib::g_log;
 use std::cell::RefCell;
 use std::error::Error;
 use std::future::Future;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -225,16 +227,20 @@ impl ResumeWindow {
     }
 }
 
-/// Bind the key in sway, on the lock screen too, replacing any binding it
-/// had.
-pub fn bind() -> Result<(), Box<dyn Error>> {
-    let mut sway = swayipc::Connection::new()?;
+/// Bind the key in the sway at the other end of `sway`, on the lock screen
+/// too, replacing any binding it had. The sway link runs this on every sway
+/// it finds and after every reload. A binding sway refuses is logged; only
+/// losing sway is an error.
+pub fn bind(sway: &mut swayipc::Connection) -> swayipc::Fallible<()> {
     // sway keeps a `--locked` binding apart from a plain one of the same
-    // key, and prefers the plain one while unlocked: drop both.
-    let _ = sway.run_command(format!("unbindsym {KEY}"));
-    let _ = sway.run_command(format!("unbindsym --locked {KEY}"));
+    // key, and prefers the plain one while unlocked: drop both. Unbinding a
+    // key that is not bound is refused, which is fine.
+    sway.run_command(format!("unbindsym {KEY}"))?;
+    sway.run_command(format!("unbindsym --locked {KEY}"))?;
     for outcome in sway.run_command(format!("bindsym --locked --no-repeat {KEY} {COMMAND}"))? {
-        outcome?;
+        if let Err(e) = outcome {
+            g_log!(glib::LogLevel::Warning, "Cannot bind the power key: {e}");
+        }
     }
     Ok(())
 }
@@ -334,8 +340,16 @@ async fn send(logind: &LogindProxy<'_>, request: Request, interactive: bool) -> 
         .map(|_| ())
 }
 
-fn prompt() -> Result<(), Box<dyn Error>> {
-    let mut sway = swayipc::Connection::new()?;
+/// A press of the key, announced by the sway at `sway` (its IPC socket).
+pub struct KeyPress {
+    pub at: Instant,
+    pub sway: PathBuf,
+}
+
+/// Show the prompt in the sway the key was pressed in. That sway is the one
+/// the sway link found, which the daemon's own environment may not name.
+fn prompt(sway: &Path) -> Result<(), Box<dyn Error>> {
+    let mut sway = swayipc::Connection::from(UnixStream::connect(sway)?);
     for outcome in sway.run_command(format!("exec {PROMPT}"))? {
         outcome?;
     }
@@ -349,6 +363,8 @@ struct Press {
     locked: bool,
     /// The resume window's mark at the press.
     sleeps: u64,
+    /// The sway the key was pressed in.
+    sway: PathBuf,
 }
 
 /// The outcome of `press`, decided by [`DECISION_TIME`] after it.
@@ -391,7 +407,7 @@ async fn carry_out(
     match outcome {
         Outcome::Nothing => {}
         Outcome::Prompt => {
-            if let Err(e) = prompt() {
+            if let Err(e) = prompt(&press.sway) {
                 g_log!(glib::LogLevel::Warning, "Cannot show the power prompt: {e}");
             }
         }
@@ -410,9 +426,8 @@ async fn carry_out(
     }
 }
 
-/// Handle the presses sent to `presses`, each with the time it was made,
-/// for the lifetime of the daemon.
-pub async fn run(presses: async_channel::Receiver<Instant>, lock: LockWatch, chassis: Chassis) {
+/// Handle the presses sent to `presses` for the lifetime of the daemon.
+pub async fn run(presses: async_channel::Receiver<KeyPress>, lock: LockWatch, chassis: Chassis) {
     let setup = async {
         let system = Connection::system().await?;
         LogindProxy::builder(&system)
@@ -433,15 +448,16 @@ pub async fn run(presses: async_channel::Receiver<Instant>, lock: LockWatch, cha
     glib::spawn_future_local(follow_sleep(logind.clone(), window.clone()));
 
     let settings = PowerSettings::new();
-    while let Ok(pressed_at) = presses.recv().await {
-        if window.borrow().ignores(pressed_at) {
+    while let Ok(KeyPress { at, sway }) = presses.recv().await {
+        if window.borrow().ignores(at) {
             continue;
         }
         let press = Press {
-            at: pressed_at,
+            at,
             action: settings.power_button_action(),
             locked: lock.locked_since().is_some(),
             sleeps: window.borrow().mark(),
+            sway,
         };
         // A press still being decided, or a pending authorization, must not
         // hold up the next press.
@@ -491,6 +507,38 @@ mod tests {
     #[test]
     fn the_prompt_is_the_end_session_dialog() {
         assert_eq!(PROMPT, "/usr/bin/gnome-session-quit --power-off");
+    }
+
+    #[test]
+    fn the_prompt_goes_to_the_sway_the_key_was_pressed_in() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("rpk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let sway = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0u8; 14];
+            stream.read_exact(&mut header).unwrap();
+            assert_eq!(&header[..6], b"i3-ipc");
+            let len = u32::from_ne_bytes(header[6..10].try_into().unwrap());
+            assert_eq!(u32::from_ne_bytes(header[10..14].try_into().unwrap()), 0);
+            let mut payload = vec![0u8; len as usize];
+            stream.read_exact(&mut payload).unwrap();
+            let reply = br#"[{"success":true}]"#;
+            let mut msg = b"i3-ipc".to_vec();
+            msg.extend((reply.len() as u32).to_ne_bytes());
+            msg.extend(0u32.to_ne_bytes());
+            msg.extend(reply);
+            stream.write_all(&msg).unwrap();
+            String::from_utf8(payload).unwrap()
+        });
+        prompt(&path).unwrap();
+        assert_eq!(sway.join().unwrap(), format!("exec {PROMPT}"));
+        // No sway there: an error, not a panic.
+        assert!(prompt(&dir.join("missing")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -24,6 +24,7 @@ mod power_source;
 mod profiles;
 mod screensaver;
 mod session;
+mod sway_link;
 mod swayidle;
 
 // Removable-media automount and its passphrase prompts.
@@ -198,9 +199,21 @@ impl Manager {
         self.idle.clone()
     }
 
-    pub fn run(self) -> Result<(), Box<dyn Error>> {
+    /// Start the idle actions and the link to sway. Every press of the
+    /// power key in sway goes to `presses`.
+    pub fn run(
+        self,
+        presses: async_channel::Sender<power_key::KeyPress>,
+    ) -> Result<(), Box<dyn Error>> {
         let send_reload_event = self.idle.reload.clone();
         let recv_reload_event = self.recv_reload_event.clone();
+
+        // Look for sway in a thread of its own; it binds the power key on
+        // every sway it finds and after every reload, sends the key's
+        // presses to `presses`, and asks for a reload whenever sway is found
+        // or lost, which starts or stops swayidle.
+        let tx_cpy = send_reload_event.clone();
+        let link = sway_link::Link::start(presses, move || request_reload(&tx_cpy));
 
         // Send initial Reload
         request_reload(&send_reload_event);
@@ -243,8 +256,13 @@ impl Manager {
 
         // swayidle runs as a systemd user unit, which starts it again when it
         // ends; see the swayidle module. Each reload writes its config file
-        // and restarts it when the config changed.
+        // and restarts it when the config changed, or when sway was found
+        // again; without sway the unit is stopped until sway is back.
         let mut swayidle = swayidle::Swayidle::new(swayidle::config_path(), swayidle::restart_unit);
+        // The sway the running swayidle belongs to
+        let mut current_sway: Option<sway_link::Compositor> = None;
+        // Whether swayidle was stopped since sway was last lost
+        let mut stopped = false;
         glib::spawn_future_local(async move {
             // Marks left by an earlier daemon's swayidle tell nothing about
             // this one's idle time.
@@ -282,6 +300,22 @@ impl Manager {
                 // after a power-source change with the same action), unless
                 // a restart was asked for.
                 let restart = self.idle.restart.take();
+                // A new sway (or the same one after a restart) needs a new
+                // swayidle: the old one went, or is going, with its sway.
+                let compositor = link.compositor();
+                let restart = restart || compositor != current_sway;
+                current_sway = compositor;
+                if current_sway.is_none() {
+                    // Without sway swayidle starts once it is back.
+                    if !stopped {
+                        stopped = true;
+                        if let Err(e) = swayidle.stop(swayidle::stop_unit()).await {
+                            g_log!(glib::LogLevel::Warning, "Cannot stop swayidle: {e}");
+                        }
+                    }
+                    continue;
+                }
+                stopped = false;
                 match swayidle.apply(config, restart).await {
                     Ok(true) => g_log!(glib::LogLevel::Info, "Swayidle Reloaded"),
                     Ok(false) => {}
@@ -1802,134 +1836,6 @@ mod idle_tests {
     }
 }
 
-/// Bind the power button, bind it again after every sway reload, and send
-/// every press to `presses`, with the time it was made.
-///
-/// The binding is added over sway IPC, and `swaymsg reload` (Super+Shift+C,
-/// and `regolith-look` after every look change) rebuilds the bindings from
-/// the config files, which drops it. powerd keeps logind's power key
-/// inhibitor, so the button then did nothing at all.
-///
-/// The sway events are read in a thread of their own, as the sway IPC
-/// client blocks; the binding is set on the main context.
-fn follow_power_button(presses: async_channel::Sender<Instant>) {
-    let bind = || {
-        if let Err(e) = power_key::bind() {
-            g_log!(glib::LogLevel::Warning, "Cannot bind the power button: {e}");
-        }
-    };
-    bind();
-    let (send_reload, recv_reload) = async_channel::unbounded();
-    std::thread::spawn(move || {
-        let result = swayipc::Connection::new().and_then(|conn| {
-            watch_sway(
-                conn,
-                || {
-                    let _ = send_reload.try_send(());
-                },
-                || {
-                    let _ = presses.try_send(Instant::now());
-                },
-            )
-        });
-        if let Err(e) = result {
-            g_log!(glib::LogLevel::Warning, "Stopped following sway: {e}");
-        }
-    });
-    glib::spawn_future_local(async move {
-        while recv_reload.recv().await.is_ok() {
-            bind();
-        }
-    });
-}
-
-/// Call `on_reload` after every sway config reload (the workspace event
-/// with change `reload`, sent once the new config is in place), and
-/// `on_power_key` whenever sway runs the power key's binding, until the
-/// connection to sway ends.
-fn watch_sway(
-    conn: swayipc::Connection,
-    mut on_reload: impl FnMut(),
-    mut on_power_key: impl FnMut(),
-) -> swayipc::Fallible<()> {
-    let events = [swayipc::EventType::Workspace, swayipc::EventType::Binding];
-    for event in conn.subscribe(events)? {
-        match event? {
-            swayipc::Event::Workspace(workspace)
-                if workspace.change == swayipc::WorkspaceChange::Reload =>
-            {
-                on_reload()
-            }
-            swayipc::Event::Binding(binding) if binding.binding.command == power_key::COMMAND => {
-                on_power_key()
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod sway_reload_tests {
-    use super::{power_key, watch_sway};
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-
-    /// A sway IPC message: magic, payload length, type, payload.
-    fn ipc_message(kind: u32, payload: &str) -> Vec<u8> {
-        let mut msg = b"i3-ipc".to_vec();
-        msg.extend((payload.len() as u32).to_ne_bytes());
-        msg.extend(kind.to_ne_bytes());
-        msg.extend(payload.as_bytes());
-        msg
-    }
-
-    #[test]
-    fn follows_sway_reloads_and_the_power_key_until_sway_goes_away() {
-        let (client, mut server) = UnixStream::pair().unwrap();
-        let fake_sway = std::thread::spawn(move || {
-            let mut header = [0u8; 14];
-            server.read_exact(&mut header).unwrap();
-            assert_eq!(&header[..6], b"i3-ipc");
-            let len = u32::from_ne_bytes(header[6..10].try_into().unwrap());
-            let kind = u32::from_ne_bytes(header[10..14].try_into().unwrap());
-            let mut payload = vec![0u8; len as usize];
-            server.read_exact(&mut payload).unwrap();
-            assert_eq!(kind, 2, "SUBSCRIBE");
-            assert_eq!(
-                String::from_utf8(payload).unwrap(),
-                r#"["workspace","binding"]"#
-            );
-            server
-                .write_all(&ipc_message(2, r#"{"success":true}"#))
-                .unwrap();
-            // Workspace events; only "reload" counts.
-            for change in ["reload", "init", "empty", "reload"] {
-                let event = format!(r#"{{"change":"{change}","current":null,"old":null}}"#);
-                server.write_all(&ipc_message(0x8000_0000, &event)).unwrap();
-            }
-            // Binding events; only the power key's binding counts.
-            for command in [power_key::COMMAND, "exec foot", power_key::COMMAND] {
-                let event = format!(
-                    r#"{{"change":"run","binding":{{"command":"{command}","event_state_mask":[],"input_code":0,"symbol":"XF86PowerOff","input_type":"keyboard"}}}}"#
-                );
-                server.write_all(&ipc_message(0x8000_0005, &event)).unwrap();
-            }
-            // Dropping the socket stands for sway exiting.
-        });
-        let (mut reloads, mut presses) = (0, 0);
-        let result = watch_sway(
-            swayipc::Connection::from(client),
-            || reloads += 1,
-            || presses += 1,
-        );
-        fake_sway.join().unwrap();
-        assert_eq!(reloads, 2);
-        assert_eq!(presses, 2);
-        assert!(result.is_err());
-    }
-}
-
 fn main() {
     // The chassis the power key follows, read from hostnamed first thing so
     // that it is known by the first press. It is read in a thread of its own.
@@ -2000,12 +1906,11 @@ fn main() {
     // name. They run in a thread of their own.
     end_session::start();
 
-    manager.run().expect("Failed to run");
-
-    // The power key: sway announces every press, powerd decides what it
-    // does, as gnome-settings-daemon does in the X11 session.
+    // The power key: sway announces every press over the link that
+    // `Manager::run` keeps, powerd decides what it does, as
+    // gnome-settings-daemon does in the X11 session.
     let (send_press, recv_press) = async_channel::unbounded();
-    follow_power_button(send_press);
+    manager.run(send_press).expect("Failed to run");
     glib::spawn_future_local(power_key::run(recv_press, lock_watch, chassis));
 
     // Hold the power-saver profile while the battery is low, as
