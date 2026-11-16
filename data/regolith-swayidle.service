@@ -2,7 +2,8 @@
 Description=Regolith idle actions (swayidle, set up by regolith-powerd)
 Documentation=man:swayidle(1)
 # regolith-powerd writes the config file from the settings and starts or
-# restarts this unit; stopping or restarting powerd stops swayidle.
+# restarts this unit, and stops it while sway is away; stopping or
+# restarting powerd stops swayidle.
 PartOf=regolith-init-powerd.service
 After=regolith-init-powerd.service
 # Never give up on starting swayidle again.
@@ -10,6 +11,9 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=exec
+# The commands swayidle runs talk to the sway in SWAYSOCK; i3 IPC clients
+# (i3-msg, i3ipc) prefer I3SOCK, which can name another sway, or none.
+UnsetEnvironment=I3SOCK
 ExecStart=/usr/bin/swayidle -w -C %t/regolith-powerd/swayidle.conf
 # Start swayidle again whenever it ends or cannot be started: after 1 s at
 # first, then longer each time, up to 30 s. A restart through powerd (new
