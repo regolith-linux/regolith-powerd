@@ -18,6 +18,8 @@
 //! that the session's logout, reboot and shutdown keybindings show:
 //!
 //! - the button confirms, and closing the bar cancels;
+//! - when swaynag supports it (`--keyboard-focus`), the bar takes the
+//!   keyboard as the X11 dialog does: Return confirms and Escape cancels;
 //! - when nothing inhibits logging out, the action is taken once the time
 //!   gnome-session gives (60 seconds) is up, as gnome-flashback's dialog
 //!   does;
@@ -146,6 +148,19 @@ fn prompt_args(
         })
         .collect();
     (args, Some(details))
+}
+
+/// Whether the prompt takes `--keyboard-focus exclusive`, which lets it be
+/// answered from the keyboard. Only sway-regolith's swaynag has it, and a
+/// swaynag given an option it does not know shows nothing, so its help is
+/// checked first.
+fn supports_keyboard_focus(prompt: &Path) -> bool {
+    Command::new(prompt)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("--keyboard-focus"))
 }
 
 /// Whether a `gnome-session-quit` of `uid` that asked for `action` without a
@@ -402,7 +417,14 @@ impl Dialog {
                 .round() as u32
         });
         let (args, details) = prompt_args(action, &inhibitors, left);
-        let spawned = Command::new(&self.config.prompt)
+        let mut command = Command::new(&self.config.prompt);
+        // exclusive rather than on-demand: like the X11 dialog, the prompt
+        // keeps the keyboard until it is answered, so keys meant for it
+        // cannot land in a window that took the focus meanwhile
+        if supports_keyboard_focus(&self.config.prompt) {
+            command.args(["--keyboard-focus", "exclusive"]);
+        }
+        let spawned = command
             .args(&args)
             .stdin(if details.is_some() {
                 Stdio::piped()
@@ -620,6 +642,47 @@ pub(crate) mod tests {
         );
     }
 
+    /// Waits until the script just written to `path` can be executed. A
+    /// fork in another test thread can still hold it open for writing, and
+    /// exec then fails with ETXTBSY; `supports_keyboard_focus` would take
+    /// that for a swaynag without the option.
+    fn wait_until_executable(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Command::new(path)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .output()
+            .is_err_and(|e| e.raw_os_error() == Some(libc::ETXTBSY))
+        {
+            assert!(Instant::now() < deadline, "{} stays busy", path.display());
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn asks_for_keyboard_focus_only_where_supported() {
+        let dir = std::env::temp_dir().join(format!("powerd-esd-kbd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let prompt = |name: &str, help: &str| {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\nprintf '{help}'\nexit 1\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            wait_until_executable(&path);
+            path
+        };
+        // sway-regolith's swaynag, and one without the option
+        let patched = prompt(
+            "patched",
+            "  -v, --version  Show the version.\\n  -k, --keyboard-focus none|exclusive|on-demand\\n",
+        );
+        let stock = prompt("stock", "  -v, --version  Show the version.\\n");
+        assert!(supports_keyboard_focus(&patched));
+        assert!(!supports_keyboard_focus(&stock));
+        assert!(!supports_keyboard_focus(&dir.join("missing")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn fake_process(root: &Path, pid: &str, argv: &[&str]) {
         let dir = root.join(pid);
         fs::create_dir_all(&dir).unwrap();
@@ -724,8 +787,9 @@ pub(crate) mod tests {
     /// A stand-in for swaynag. It records its arguments and details, then
     /// does what the file `mode` next to it says: `confirm` presses the
     /// button (runs its command, as swaynag does), `dismiss` closes the bar,
-    /// anything else stays until killed.
+    /// anything else stays until killed. Its help lists `--keyboard-focus`.
     const FAKE_PROMPT: &str = r#"#!/bin/sh
+[ "$1" = --help ] && { echo '  -k, --keyboard-focus none|exclusive|on-demand'; exit 1; }
 dir=$(dirname "$0")
 n=$(ls "$dir" | grep -c '^args\.')
 printf '%s\n' "$@" > "$dir/args.$n"
@@ -753,6 +817,7 @@ esac
         let prompt = prompt_dir.join("swaynag");
         fs::write(&prompt, FAKE_PROMPT).unwrap();
         fs::set_permissions(&prompt, fs::Permissions::from_mode(0o755)).unwrap();
+        wait_until_executable(&prompt);
         let set_mode = |mode: &str| fs::write(prompt_dir.join("mode"), mode).unwrap();
         let prompts = || {
             fs::read_dir(&prompt_dir)
@@ -869,6 +934,10 @@ esac
         open(2, 60, &["/org/gnome/SessionManager/Inhibitor2"]).unwrap();
         expect(&["ConfirmedReboot", "Closed"]);
         let args = read("args.0".into());
+        assert!(
+            args.starts_with("--keyboard-focus\nexclusive\n-t\n"),
+            "{args}"
+        );
         assert!(args.contains("-Z\nReboot\necho confirmed\n"), "{args}");
         assert!(
             args.contains("restart automatically in 60 seconds"),
