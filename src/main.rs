@@ -14,6 +14,7 @@ use std::{
 use zbus::export::futures_util::future;
 
 mod battery;
+mod brightness;
 mod end_session;
 mod idle_monitor;
 mod logind;
@@ -303,7 +304,6 @@ impl Manager {
         IdleSettings {
             idle_delay: self.session_settings.idle_delay(),
             idle_dim: self.power_settings.idle_dim(),
-            idle_brightness: self.power_settings.idle_brightness(),
             locks: lock_triggers(
                 self.screensaver_settings.lock_enabled(),
                 self.lock_on_suspend(),
@@ -505,10 +505,9 @@ impl IdleState {
 struct IdleSettings {
     /// `idle-delay` (Screen Blank), in seconds; 0 is never
     idle_delay: u32,
-    /// `idle-dim` (Dim Screen)
+    /// `idle-dim` (Dim Screen); the brightness it dims to, `idle-brightness`,
+    /// is applied by [`brightness`]
     idle_dim: bool,
-    /// `idle-brightness`, the brightness to dim to, in percent
-    idle_brightness: i32,
     locks: LockTriggers,
     /// `lock-delay`, seconds from the blank to the idle lock
     lock_delay: u32,
@@ -535,14 +534,15 @@ fn swayidle_commands(settings: &IdleSettings) -> Vec<Vec<String>> {
     let usual_idle = [SESSION_IN_FOREGROUND, IDLE_NOT_INHIBITED];
 
     if let Some(dim_timeout_sec) = times.dim {
-        // Dim the screen to idle-brightness, and restore the brightness saved
-        // then when the user comes back (once: a dim left out above saves
-        // none)
-        let mut dim = Manager::get_timeout_cmd(
-            dim_timeout_sec,
-            &only_if(&usual_idle, &dim_cmd(settings.idle_brightness)),
-        );
-        dim.append(&mut Manager::get_resume_cmd(&restore_dim_cmd()));
+        // Dim through org.gnome.Shell.Brightness (see [`brightness`]), which
+        // lowers the screen to idle-brightness and brings it back when the
+        // user comes back, unless they changed it meanwhile. Undimming an
+        // undimmed screen does nothing, so a dim left out above leaves
+        // nothing to bring back.
+        let dim_cmd = only_if(&usual_idle, &brightness::idle_dim_command(true));
+        let undim_cmd = brightness::idle_dim_command(false);
+        let mut dim = Manager::get_timeout_cmd(dim_timeout_sec, &dim_cmd);
+        dim.append(&mut Manager::get_resume_cmd(&undim_cmd));
         commands.push(dim);
     }
 
@@ -598,28 +598,14 @@ fn swayidle_commands(settings: &IdleSettings) -> Vec<Vec<String>> {
     commands
 }
 
-/// Shell command that saves the current brightness for
-/// [`restore_dim_cmd`], and dims the screen to `idle_brightness` percent if
-/// it is brighter than that. It is a single line, as each line of
-/// swayidle's config file is one command.
-fn dim_cmd(idle_brightness: i32) -> String {
-    format!(
-        "export curr_brightness=$(light); \
-         echo $curr_brightness | tee {DIM_SAVED_BRIGHTNESS}; \
-         if [ 1 -eq \"$(echo \"${{curr_brightness}} > {idle_brightness}\" | bc)\" ]; then \
-         light -S {idle_brightness}; fi"
-    )
-}
-
 #[cfg(test)]
 mod swayidle_config_tests {
     use super::{
-        blank_while_locked_commands, dim_cmd, guarded_sleep_cmd, only_if, restore_dim_cmd,
-        swayidle, swayidle_commands, IdleSettings, LockTriggers, Manager, SleepTimeout,
-        DISPLAY_OFF, DISPLAY_ON, IDLE_MARK, IDLE_NOT_INHIBITED, JUST_LOCKED_BLANK_SECS,
-        LOCKED_BLANK_SECS, LOCKER, LOCK_WAIT, SESSION_IN_FOREGROUND, SLEEP_DUE_MARK,
+        blank_while_locked_commands, brightness, guarded_sleep_cmd, only_if, swayidle,
+        swayidle_commands, IdleSettings, LockTriggers, Manager, SleepTimeout, DISPLAY_OFF,
+        DISPLAY_ON, IDLE_MARK, IDLE_NOT_INHIBITED, JUST_LOCKED_BLANK_SECS, LOCKED_BLANK_SECS,
+        LOCKER, LOCK_WAIT, SESSION_IN_FOREGROUND, SLEEP_DUE_MARK,
     };
-    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
     /// What the usual idle actions are guarded with.
     const USUAL_IDLE: [&str; 2] = [SESSION_IN_FOREGROUND, IDLE_NOT_INHIBITED];
@@ -629,7 +615,6 @@ mod swayidle_config_tests {
         IdleSettings {
             idle_delay: 300,
             idle_dim: true,
-            idle_brightness: 30,
             locks: LockTriggers {
                 idle: true,
                 before_sleep: true,
@@ -657,10 +642,10 @@ mod swayidle_config_tests {
         assert_eq!(just_locked[4], locked[4]);
         let mut names = vec![
             (
-                only_if(&USUAL_IDLE, &dim_cmd(settings.idle_brightness)),
+                only_if(&USUAL_IDLE, &brightness::idle_dim_command(true)),
                 "<dim>".to_string(),
             ),
-            (restore_dim_cmd(), "<restore>".into()),
+            (brightness::idle_dim_command(false), "<restore>".into()),
             (only_if(&USUAL_IDLE, DISPLAY_OFF), "<idle off>".into()),
             (only_if(&USUAL_IDLE, &lock), "<idle lock>".into()),
             (just_locked[2].clone(), "<blank if just locked>".into()),
@@ -851,84 +836,20 @@ mod swayidle_config_tests {
     }
 
     #[test]
-    fn config_dims_to_idle_brightness() {
-        let settings = IdleSettings {
-            idle_brightness: 50,
-            ..defaults()
-        };
-        let commands = swayidle_commands(&settings);
-        assert_eq!(commands[0][2], only_if(&USUAL_IDLE, &dim_cmd(50)));
-        assert_eq!(config(&settings)[0], DIM);
+    fn config_dims_through_set_dimming() {
+        let commands = swayidle_commands(&defaults());
+        assert_eq!(
+            commands[0][2],
+            only_if(&USUAL_IDLE, &brightness::idle_dim_command(true))
+        );
+        assert_eq!(commands[0][4], brightness::idle_dim_command(false));
+        assert_eq!(config(&defaults())[0], DIM);
         // Every command is a single line of the config file.
         let text = swayidle::config(&commands);
         assert_eq!(
             text.lines().filter(|l| !l.starts_with('#')).count(),
             commands.len()
         );
-    }
-
-    /// Run `cmd` through `sh -c`, as swayidle does, with stand-ins for
-    /// light (at `brightness`) and bc, and return the light calls that set
-    /// the brightness and the brightness saved for the resume command.
-    fn run_dim(dir: &std::path::Path, cmd: &str, brightness: u32) -> (Vec<String>, String) {
-        let bin = dir.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        fs::write(
-            bin.join("light"),
-            format!(
-                "#!/bin/sh\nif [ $# -eq 0 ]; then echo {brightness}; \
-                 else echo \"$*\" >> \"$XDG_RUNTIME_DIR/light.log\"; fi\n"
-            ),
-        )
-        .unwrap();
-        fs::write(
-            bin.join("bc"),
-            "#!/bin/sh\nread a op b\n[ \"$op\" = '>' ] || exit 2\n\
-             if [ \"$a\" -gt \"$b\" ]; then echo 1; else echo 0; fi\n",
-        )
-        .unwrap();
-        for f in ["light", "bc"] {
-            fs::set_permissions(bin.join(f), fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let _ = fs::remove_file(dir.join("light.log"));
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-            .env("XDG_RUNTIME_DIR", dir)
-            .stdout(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "{cmd}");
-        let calls = fs::read_to_string(dir.join("light.log"))
-            .map(|l| l.lines().map(str::to_string).collect())
-            .unwrap_or_default();
-        let saved = fs::read_to_string(dir.join("screen_brightness_old.var")).unwrap_or_default();
-        (calls, saved.trim().to_string())
-    }
-
-    #[test]
-    fn dim_saves_the_brightness_and_dims_only_a_brighter_screen() {
-        let dir =
-            std::env::temp_dir().join(format!("regolith-powerd-test-{}-dim", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let dim = dim_cmd(30);
-        assert_eq!(
-            run_dim(&dir, &dim, 80),
-            (vec!["-S 30".to_string()], "80".into())
-        );
-        let restore = restore_dim_cmd();
-        assert_eq!(
-            run_dim(&dir, &restore, 30),
-            (vec!["-S 80".to_string()], "".into())
-        );
-        // Restored once: with no dim since, there is nothing to restore.
-        assert_eq!(run_dim(&dir, &restore, 30), (vec![], "".into()));
-        assert_eq!(run_dim(&dir, &dim, 30), (vec![], "30".into()));
-        assert_eq!(run_dim(&dir, &dim, 20), (vec![], "20".into()));
-        assert_eq!(run_dim(&dir, &restore, 20).0, ["-S 20"]);
-        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -979,18 +900,6 @@ mod reload_tests {
 const DISPLAY_OFF: &str = "swaymsg output '*' dpms off";
 const DISPLAY_ON: &str = "swaymsg output '*' dpms on";
 
-/// Where the idle dim keeps the brightness to restore, until it is restored.
-const DIM_SAVED_BRIGHTNESS: &str = "$XDG_RUNTIME_DIR/screen_brightness_old.var";
-
-/// Shell command that restores the brightness saved by the idle dim, once:
-/// with no dim since the last restore (or a dim left out), there is none.
-fn restore_dim_cmd() -> String {
-    format!(
-        "if [ -e {DIM_SAVED_BRIGHTNESS} ]; then \
-         light -S $(cat {DIM_SAVED_BRIGHTNESS}); rm -f {DIM_SAVED_BRIGHTNESS}; fi"
-    )
-}
-
 /// Shell command that undoes what swayidle's timeouts did: it restores the
 /// brightness from before a dim and turns the outputs on, as
 /// gnome-settings-daemon does when it goes back to its normal idle mode.
@@ -1005,7 +914,7 @@ fn wake_cmd() -> String {
     format!(
         "{}; rm -f \"{LOCKED_BLANK_MARK}\" {IDLE_MARK} {SLEEP_DUE_MARK} \"{SLEEP_HELD_UNTIL}\"; \
          {DISPLAY_ON}",
-        restore_dim_cmd()
+        brightness::idle_dim_command(false)
     )
 }
 
@@ -1237,7 +1146,7 @@ mod session_guard_tests {
         let _ = fs::remove_dir_all(&dir);
         let bin = dir.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        for tool in ["light", "swaymsg"] {
+        for tool in ["gdbus", "swaymsg"] {
             fs::write(
                 bin.join(tool),
                 format!("#!/bin/sh\necho {tool} \"$*\" >> \"$XDG_RUNTIME_DIR/calls\"\n"),
@@ -1257,20 +1166,22 @@ mod session_guard_tests {
             assert!(status.success());
             fs::read_to_string(dir.join("calls")).unwrap()
         };
-        // Dimmed and blanked on the locked screen: both undone, once.
-        fs::write(dir.join("screen_brightness_old.var"), "70\n").unwrap();
+        let undim = "gdbus call --session --dest org.gnome.Shell.Brightness \
+                     --object-path /org/gnome/Shell/Brightness \
+                     --method org.gnome.Shell.Brightness.SetDimming false\n";
+        // Dimmed and blanked on the locked screen: both undone.
         fs::write(dir.join("regolith-powerd-locked-blank"), "").unwrap();
         fs::write(dir.join("regolith-powerd-idle"), "").unwrap();
         fs::write(dir.join("regolith-powerd-sleep-due"), "").unwrap();
         fs::write(dir.join("regolith-powerd-sleep-held-until"), "1\n").unwrap();
-        assert_eq!(run(), "light -S 70\nswaymsg output * dpms on\n");
-        assert!(!dir.join("screen_brightness_old.var").exists());
+        assert_eq!(run(), format!("{undim}swaymsg output * dpms on\n"));
         assert!(!dir.join("regolith-powerd-locked-blank").exists());
         assert!(!dir.join("regolith-powerd-idle").exists());
         assert!(!dir.join("regolith-powerd-sleep-due").exists());
         assert!(!dir.join("regolith-powerd-sleep-held-until").exists());
-        // Nothing to restore: the outputs just go on.
-        assert_eq!(run(), "swaymsg output * dpms on\n");
+        // Nothing left: undimming an undimmed screen does nothing, and the
+        // outputs just go on.
+        assert_eq!(run(), format!("{undim}swaymsg output * dpms on\n"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2061,6 +1972,11 @@ fn main() {
     // X11 session. It follows sway's idle notifications in threads of its
     // own.
     idle_monitor::start();
+
+    // The screen-brightness interface and automatic brightness, which GNOME
+    // Shell (gnome-flashback in the X11 session) and gnome-settings-daemon
+    // provide. They run in a thread of their own.
+    brightness::start();
 
     let app = Application::new(Some("org.regolith.powerd"), ApplicationFlags::IS_SERVICE);
 
