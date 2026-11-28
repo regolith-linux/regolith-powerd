@@ -14,6 +14,7 @@ use swayipc;
 mod battery;
 mod end_session;
 mod idle_monitor;
+mod lid_safety;
 mod logind;
 mod monitor_labels;
 mod power_source;
@@ -1204,6 +1205,11 @@ fn main() {
 
     // Follow the power source, as gnome-settings-daemon does through UPower.
     glib::spawn_future_local(power_source::run(idle));
+
+    // GNOME's lid close safety timer: act on a closed lid once the last
+    // external output is gone, and let the laptop panel follow the external
+    // outputs while the lid is closed.
+    lid_safety::start();
 
     // The confirmation that gnome-session asks the shell for before ending
     // the session, which gnome-flashback provides in the X11 session, and the
