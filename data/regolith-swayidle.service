@@ -1,0 +1,27 @@
+[Unit]
+Description=Regolith idle actions (swayidle, set up by regolith-powerd)
+Documentation=man:swayidle(1)
+# regolith-powerd writes the config file from the settings and starts or
+# restarts this unit; stopping or restarting powerd stops swayidle.
+PartOf=regolith-init-powerd.service
+After=regolith-init-powerd.service
+# Never give up on starting swayidle again.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/swayidle -w -C %t/regolith-powerd/swayidle.conf
+# Start swayidle again whenever it ends or cannot be started: after 1 s at
+# first, then longer each time, up to 30 s. A restart through powerd (new
+# settings) starts the count again.
+Restart=always
+RestartSec=1
+RestartSteps=5
+RestartMaxDelaySec=30
+# swayidle starts the lock screen, which then runs in this unit. Stopping
+# swayidle, or swayidle crashing, must not take it down and unlock the
+# session, so only swayidle itself is stopped.
+KillMode=process
+# On SIGTERM swayidle runs the resume commands of the timeouts that fired
+# (brightness, outputs back on) before exiting.
+TimeoutStopSec=5
