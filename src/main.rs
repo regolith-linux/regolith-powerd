@@ -16,6 +16,7 @@ use zbus::export::futures_util::future;
 mod battery;
 mod end_session;
 mod idle_monitor;
+mod keyboard;
 mod logind;
 mod monitor_labels;
 mod power_source;
@@ -287,8 +288,23 @@ impl Manager {
                 // after a power-source change with the same action), unless
                 // a restart was asked for.
                 let restart = self.idle.restart.take();
+                if !restart && swayidle.would_restart(&config, false) {
+                    // Its resume commands bring the screen back, but not
+                    // the keyboard: the user is not back (see [`keyboard`]).
+                    // During an idle period, it tells when the user comes
+                    // back until the keyboard's input watch can. A restart
+                    // asked for brings the screen back on purpose (see
+                    // [`IdleState::request_restart`]), and the keyboard
+                    // with it.
+                    if let Some(pid) = swayidle::main_pid().await {
+                        keyboard::swayidle_stopping(pid).await;
+                    }
+                }
                 match swayidle.apply(config, restart).await {
-                    Ok(true) => g_log!(glib::LogLevel::Info, "Swayidle Reloaded"),
+                    Ok(true) => {
+                        keyboard::swayidle_started();
+                        g_log!(glib::LogLevel::Info, "Swayidle Reloaded")
+                    }
                     Ok(false) => {}
                     Err(e) => g_log!(glib::LogLevel::Warning, "Cannot reload swayidle: {e}"),
                 }
@@ -535,21 +551,23 @@ fn swayidle_commands(settings: &IdleSettings) -> Vec<Vec<String>> {
     let usual_idle = [SESSION_IN_FOREGROUND, IDLE_NOT_INHIBITED];
 
     if let Some(dim_timeout_sec) = times.dim {
-        // Dim the screen to idle-brightness, and restore the brightness saved
-        // then when the user comes back (once: a dim left out above saves
-        // none)
+        // Dim the screen and the keyboard backlight to idle-brightness, and
+        // restore the brightness saved then when the user comes back (once:
+        // a dim left out above saves none)
         let mut dim = Manager::get_timeout_cmd(
             dim_timeout_sec,
-            &only_if(&usual_idle, &dim_cmd(settings.idle_brightness)),
+            &only_if(&usual_idle, &idle_dim_cmd(settings.idle_brightness)),
         );
-        dim.append(&mut Manager::get_resume_cmd(&restore_dim_cmd()));
+        dim.append(&mut Manager::get_resume_cmd(&idle_restore_cmd()));
         commands.push(dim);
     }
 
     if let Some(display_off_timeout_sec) = times.blank {
-        let mut blank =
-            Manager::get_timeout_cmd(display_off_timeout_sec, &only_if(&usual_idle, DISPLAY_OFF));
-        blank.append(&mut Manager::get_resume_cmd(DISPLAY_ON));
+        let mut blank = Manager::get_timeout_cmd(
+            display_off_timeout_sec,
+            &only_if(&usual_idle, &idle_off_cmd()),
+        );
+        blank.append(&mut Manager::get_resume_cmd(&idle_on_cmd()));
         commands.push(blank);
 
         // Locked lock-delay seconds after display off
@@ -598,6 +616,37 @@ fn swayidle_commands(settings: &IdleSettings) -> Vec<Vec<String>> {
     commands
 }
 
+/// The idle dim: [`dim_cmd`], and the keyboard backlight dims with the
+/// screen (see [`keyboard`]).
+fn idle_dim_cmd(idle_brightness: i32) -> String {
+    format!(
+        "{}; {}",
+        dim_cmd(idle_brightness),
+        keyboard::idle_command(&format!("Dim i {idle_brightness}"))
+    )
+}
+
+/// What undoes the idle dim: [`restore_dim_cmd`], and the keyboard
+/// backlight comes back with the screen.
+fn idle_restore_cmd() -> String {
+    format!(
+        "{}; {}",
+        restore_dim_cmd(),
+        keyboard::idle_command("Restore")
+    )
+}
+
+/// The idle blank: the outputs and the keyboard backlight go off.
+fn idle_off_cmd() -> String {
+    format!("{DISPLAY_OFF}; {}", keyboard::idle_command("Off"))
+}
+
+/// What undoes the idle blank: the outputs and the keyboard backlight come
+/// back.
+fn idle_on_cmd() -> String {
+    format!("{DISPLAY_ON}; {}", keyboard::idle_command("Restore"))
+}
+
 /// Shell command that saves the current brightness for
 /// [`restore_dim_cmd`], and dims the screen to `idle_brightness` percent if
 /// it is brighter than that. It is a single line, as each line of
@@ -614,10 +663,11 @@ fn dim_cmd(idle_brightness: i32) -> String {
 #[cfg(test)]
 mod swayidle_config_tests {
     use super::{
-        blank_while_locked_commands, dim_cmd, guarded_sleep_cmd, only_if, restore_dim_cmd,
-        swayidle, swayidle_commands, IdleSettings, LockTriggers, Manager, SleepTimeout,
-        DISPLAY_OFF, DISPLAY_ON, IDLE_MARK, IDLE_NOT_INHIBITED, JUST_LOCKED_BLANK_SECS,
-        LOCKED_BLANK_SECS, LOCKER, LOCK_WAIT, SESSION_IN_FOREGROUND, SLEEP_DUE_MARK,
+        blank_while_locked_commands, dim_cmd, guarded_sleep_cmd, idle_dim_cmd, idle_off_cmd,
+        idle_on_cmd, idle_restore_cmd, only_if, restore_dim_cmd, swayidle, swayidle_commands,
+        IdleSettings, LockTriggers, Manager, SleepTimeout, DISPLAY_OFF, DISPLAY_ON, IDLE_MARK,
+        IDLE_NOT_INHIBITED, JUST_LOCKED_BLANK_SECS, LOCKED_BLANK_SECS, LOCKER, LOCK_WAIT,
+        SESSION_IN_FOREGROUND, SLEEP_DUE_MARK,
     };
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
@@ -657,11 +707,12 @@ mod swayidle_config_tests {
         assert_eq!(just_locked[4], locked[4]);
         let mut names = vec![
             (
-                only_if(&USUAL_IDLE, &dim_cmd(settings.idle_brightness)),
+                only_if(&USUAL_IDLE, &idle_dim_cmd(settings.idle_brightness)),
                 "<dim>".to_string(),
             ),
-            (restore_dim_cmd(), "<restore>".into()),
-            (only_if(&USUAL_IDLE, DISPLAY_OFF), "<idle off>".into()),
+            (idle_restore_cmd(), "<restore>".into()),
+            (only_if(&USUAL_IDLE, &idle_off_cmd()), "<idle off>".into()),
+            (idle_on_cmd(), "<idle on>".into()),
             (only_if(&USUAL_IDLE, &lock), "<idle lock>".into()),
             (just_locked[2].clone(), "<blank if just locked>".into()),
             (locked[2].clone(), "<blank if locked>".into()),
@@ -718,7 +769,7 @@ mod swayidle_config_tests {
     }
 
     const DIM: &str = "timeout | 150 | <dim> | resume | <restore>";
-    const BLANK: &str = "timeout | 300 | <idle off> | resume | <on>";
+    const BLANK: &str = "timeout | 300 | <idle off> | resume | <idle on>";
     const IDLE_LOCK: &str = "timeout | 300 | <idle lock>";
     const SUSPEND: &str = "timeout | 1200 | <due, guarded> systemctl suspend | resume | <not due>";
     const LOCK_BEFORE_SLEEP: &str = "before-sleep | <off>;<lock>;playerctl -a pause;sleep 1";
@@ -744,7 +795,7 @@ mod swayidle_config_tests {
             config(&short),
             lines(
                 &[
-                    "timeout | 19 | <idle off> | resume | <on>",
+                    "timeout | 19 | <idle off> | resume | <idle on>",
                     "timeout | 19 | <idle lock>"
                 ],
                 &tail
@@ -759,7 +810,7 @@ mod swayidle_config_tests {
             lines(
                 &[
                     "timeout | 10 | <dim> | resume | <restore>",
-                    "timeout | 21 | <idle off> | resume | <on>",
+                    "timeout | 21 | <idle off> | resume | <idle on>",
                     "timeout | 21 | <idle lock>"
                 ],
                 &tail
@@ -857,7 +908,7 @@ mod swayidle_config_tests {
             ..defaults()
         };
         let commands = swayidle_commands(&settings);
-        assert_eq!(commands[0][2], only_if(&USUAL_IDLE, &dim_cmd(50)));
+        assert_eq!(commands[0][2], only_if(&USUAL_IDLE, &idle_dim_cmd(50)));
         assert_eq!(config(&settings)[0], DIM);
         // Every command is a single line of the config file.
         let text = swayidle::config(&commands);
@@ -905,6 +956,55 @@ mod swayidle_config_tests {
             .unwrap_or_default();
         let saved = fs::read_to_string(dir.join("screen_brightness_old.var")).unwrap_or_default();
         (calls, saved.trim().to_string())
+    }
+
+    /// The keyboard backlight dims, goes off and comes back with the screen
+    /// (see [`crate::keyboard`]).
+    #[test]
+    fn the_keyboard_follows_the_idle_dim_and_blank() {
+        let dir = std::env::temp_dir().join(format!(
+            "regolith-powerd-test-{}-keyboard-idle",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            bin.join("busctl"),
+            "#!/bin/sh\n\
+             [ \"$1 $2 $3 $4 $5\" = \"--user call org.gnome.SettingsDaemon.Power \
+             /org/regolith/powerd/KeyboardIdle org.regolith.powerd.KeyboardIdle\" ] || exit 2\n\
+             shift 5\necho keyboard \"$*\" >> \"$XDG_RUNTIME_DIR/calls\"\n",
+        )
+        .unwrap();
+        fs::write(
+            bin.join("swaymsg"),
+            "#!/bin/sh\necho swaymsg \"$*\" >> \"$XDG_RUNTIME_DIR/calls\"\n",
+        )
+        .unwrap();
+        for f in ["busctl", "swaymsg"] {
+            fs::set_permissions(bin.join(f), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The screen's own part is checked by the tests above.
+        let run = |cmd: &str| {
+            let _ = fs::remove_file(dir.join("calls"));
+            run_dim(&dir, cmd, 80);
+            fs::read_to_string(dir.join("calls")).unwrap_or_default()
+        };
+        assert_eq!(run(&idle_dim_cmd(30)), "keyboard Dim i 30\n");
+        assert_eq!(run(&idle_restore_cmd()), "keyboard Restore\n");
+        assert_eq!(
+            run(&idle_off_cmd()),
+            "swaymsg output * dpms off\nkeyboard Off\n"
+        );
+        assert_eq!(
+            run(&idle_on_cmd()),
+            "swaymsg output * dpms on\nkeyboard Restore\n"
+        );
+        // A failing call leaves the screen commands' outcome alone.
+        fs::write(bin.join("busctl"), "#!/bin/sh\nexit 1\n").unwrap();
+        assert_eq!(run(&idle_off_cmd()), "swaymsg output * dpms off\n");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -992,8 +1092,9 @@ fn restore_dim_cmd() -> String {
 }
 
 /// Shell command that undoes what swayidle's timeouts did: it restores the
-/// brightness from before a dim and turns the outputs on, as
-/// gnome-settings-daemon does when it goes back to its normal idle mode.
+/// brightness from before a dim, turns the outputs on and brings the
+/// keyboard backlight back (see [`keyboard`]), as gnome-settings-daemon
+/// does when it goes back to its normal idle mode.
 ///
 /// Run when an idle inhibitor holds idleness back again, say after an
 /// unlock. swayidle then lets go of its timeouts without running their
@@ -1004,8 +1105,9 @@ fn restore_dim_cmd() -> String {
 fn wake_cmd() -> String {
     format!(
         "{}; rm -f \"{LOCKED_BLANK_MARK}\" {IDLE_MARK} {SLEEP_DUE_MARK} \"{SLEEP_HELD_UNTIL}\"; \
-         {DISPLAY_ON}",
-        restore_dim_cmd()
+         {DISPLAY_ON}; {}",
+        restore_dim_cmd(),
+        keyboard::idle_command("Restore")
     )
 }
 
@@ -1245,6 +1347,16 @@ mod session_guard_tests {
             .unwrap();
             fs::set_permissions(bin.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // The keyboard backlight's idle calls.
+        fs::write(
+            bin.join("busctl"),
+            "#!/bin/sh\n\
+             [ \"$1 $2 $3 $4 $5\" = \"--user call org.gnome.SettingsDaemon.Power \
+             /org/regolith/powerd/KeyboardIdle org.regolith.powerd.KeyboardIdle\" ] || exit 2\n\
+             echo keyboard \"$6\" >> \"$XDG_RUNTIME_DIR/calls\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(bin.join("busctl"), fs::Permissions::from_mode(0o755)).unwrap();
         let run = || {
             let _ = fs::remove_file(dir.join("calls"));
             let status = Command::new("sh")
@@ -1263,14 +1375,18 @@ mod session_guard_tests {
         fs::write(dir.join("regolith-powerd-idle"), "").unwrap();
         fs::write(dir.join("regolith-powerd-sleep-due"), "").unwrap();
         fs::write(dir.join("regolith-powerd-sleep-held-until"), "1\n").unwrap();
-        assert_eq!(run(), "light -S 70\nswaymsg output * dpms on\n");
+        assert_eq!(
+            run(),
+            "light -S 70\nswaymsg output * dpms on\nkeyboard Restore\n"
+        );
         assert!(!dir.join("screen_brightness_old.var").exists());
         assert!(!dir.join("regolith-powerd-locked-blank").exists());
         assert!(!dir.join("regolith-powerd-idle").exists());
         assert!(!dir.join("regolith-powerd-sleep-due").exists());
         assert!(!dir.join("regolith-powerd-sleep-held-until").exists());
-        // Nothing to restore: the outputs just go on.
-        assert_eq!(run(), "swaymsg output * dpms on\n");
+        // Nothing to restore: the outputs just go on, and the keyboard
+        // keeps its level (see [`crate::keyboard`]).
+        assert_eq!(run(), "swaymsg output * dpms on\nkeyboard Restore\n");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1476,7 +1592,8 @@ const LOCKED_BLANK_MARK: &str = "$XDG_RUNTIME_DIR/regolith-powerd-locked-blank";
 /// `org.gnome.ScreenSaver`, which this daemon provides (see
 /// [`screensaver`]). When the outputs were not turned off here, coming back
 /// leaves them alone, so it doesn't turn on an output that something else
-/// turned off.
+/// turned off. The keyboard backlight goes off and comes back with the
+/// outputs (see [`keyboard`]).
 fn blank_while_locked_commands() -> Vec<Vec<String>> {
     [
         // Locked for no longer than the user has been idle
@@ -1488,7 +1605,8 @@ fn blank_while_locked_commands() -> Vec<Vec<String>> {
         let mut command =
             Manager::get_timeout_cmd(timeout, &blank_while_locked_cmd(locked_for_at_most));
         command.append(&mut Manager::get_resume_cmd(&format!(
-            "if [ -e \"{LOCKED_BLANK_MARK}\" ]; then rm -f \"{LOCKED_BLANK_MARK}\"; {DISPLAY_ON}; fi"
+            "if [ -e \"{LOCKED_BLANK_MARK}\" ]; then rm -f \"{LOCKED_BLANK_MARK}\"; {DISPLAY_ON}; {}; fi",
+            keyboard::idle_command("Restore")
         )));
         command
     })
@@ -1509,7 +1627,8 @@ fn blank_while_locked_cmd(locked_for_at_most: Option<u32>) -> String {
     };
     format!(
         "if {SESSION_IN_FOREGROUND} && [ \"$({CALL} GetActive 2>/dev/null)\" = \"b true\" ]{recently}; then \
-         {DISPLAY_OFF} && touch \"{LOCKED_BLANK_MARK}\"; fi"
+         {DISPLAY_OFF} && touch \"{LOCKED_BLANK_MARK}\"; {}; fi",
+        keyboard::idle_command("Off")
     )
 }
 
@@ -1534,7 +1653,7 @@ mod blank_while_locked_tests {
     /// that answers as `org.gnome.ScreenSaver` does when `locked_for` is the
     /// number of seconds the screen has been locked (None: not locked, or
     /// with `no_service`, not on the bus), and a stand-in swaymsg. Returns
-    /// the swaymsg calls.
+    /// the swaymsg calls and the keyboard backlight's idle calls.
     fn run(
         dir: &std::path::Path,
         cmd: &str,
@@ -1552,6 +1671,7 @@ mod blank_while_locked_tests {
             };
             format!(
                 "#!/bin/sh\n\
+                 if [ \"$1 $2 $3\" = \"--user call org.gnome.SettingsDaemon.Power\" ]; then echo \"keyboard $6\" >> \"$XDG_RUNTIME_DIR/swaymsg.log\"; exit 0; fi\n\
                  [ \"$1 $2 $3 $4 $5\" = \"--user call org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver\" ] || exit 2\n\
                  case $6 in GetActive) echo 'b {active}';; GetActiveTime) echo 'u {time}';; *) exit 2;; esac\n"
             )
@@ -1592,8 +1712,12 @@ mod blank_while_locked_tests {
         let secs: Vec<u32> = timeouts.iter().map(|t| t.0).collect();
         assert_eq!(secs, [JUST_LOCKED_BLANK_SECS, LOCKED_BLANK_SECS]);
         let (just_locked, locked) = (&timeouts[0], &timeouts[1]);
-        let off = vec!["output * dpms off".to_string()];
-        let on = vec!["output * dpms on".to_string()];
+        // The keyboard backlight goes off and comes back with the outputs.
+        let off = vec!["output * dpms off".to_string(), "keyboard Off".to_string()];
+        let on = vec![
+            "output * dpms on".to_string(),
+            "keyboard Restore".to_string(),
+        ];
         let none: Vec<String> = Vec::new();
 
         // (timeout, locked for, outputs turned off)
@@ -2103,6 +2227,10 @@ fn main() {
 
     // Follow the power source, as gnome-settings-daemon does through UPower.
     glib::spawn_future_local(power_source::run(idle));
+
+    // The keyboard backlight on the session bus, which
+    // gnome-settings-daemon's power plugin provides in the X11 session.
+    glib::spawn_future_local(keyboard::run());
 
     // The confirmation that gnome-session asks the shell for before ending
     // the session, which gnome-flashback provides in the X11 session, and the

@@ -64,6 +64,7 @@ pub fn config(commands: &[Vec<String>]) -> String {
 )]
 trait SystemdManager {
     fn restart_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
+    fn get_unit(&self, name: &str) -> zbus::Result<OwnedObjectPath>;
 }
 
 /// Start swayidle's unit, or restart it when it runs, through the systemd
@@ -76,6 +77,34 @@ pub async fn restart_unit() -> Result<(), Box<dyn Error>> {
         .restart_unit(UNIT, "replace")
         .await?;
     Ok(())
+}
+
+/// The pid of the swayidle the unit runs, if it runs one, from the
+/// service's `MainPID` on the systemd user manager.
+pub async fn main_pid() -> Option<u32> {
+    let pid = async {
+        let session = zbus::Connection::session().await?;
+        let unit = SystemdManagerProxy::new(&session)
+            .await?
+            .get_unit(UNIT)
+            .await?;
+        let properties = zbus::fdo::PropertiesProxy::builder(&session)
+            .destination("org.freedesktop.systemd1")?
+            .path(unit.into_inner())?
+            .build()
+            .await?;
+        let pid = properties
+            .get(
+                zbus::names::InterfaceName::from_static_str_unchecked(
+                    "org.freedesktop.systemd1.Service",
+                ),
+                "MainPID",
+            )
+            .await?;
+        Ok::<u32, Box<dyn Error>>(u32::try_from(pid)?)
+    };
+    // A unit that is not loaded, or runs nothing (pid 0), has no swayidle.
+    pid.await.ok().filter(|&pid| pid != 0)
 }
 
 /// swayidle's config file and the way to restart swayidle so that it reads
@@ -100,13 +129,19 @@ where
         }
     }
 
+    /// Whether [`Swayidle::apply`] with these arguments would restart
+    /// swayidle.
+    pub fn would_restart(&self, config: &str, restart: bool) -> bool {
+        restart || self.in_force.as_deref() != Some(config)
+    }
+
     /// Put `config` in force: write it and restart swayidle, unless swayidle
     /// was already restarted with this config and no `restart` is asked
     /// for. Restarting swayidle starts its idle count again, so an unchanged
     /// config leaves it running. Returns whether swayidle was restarted.
     /// After an error the next call writes and restarts again.
     pub async fn apply(&mut self, config: String, restart: bool) -> Result<bool, Box<dyn Error>> {
-        if !restart && self.in_force.as_ref() == Some(&config) {
+        if !self.would_restart(&config, restart) {
             return Ok(false);
         }
         // The file no longer matches what is in force once it is written.
@@ -274,6 +309,23 @@ mod tests {
         assert!(!apply("a\n", false));
         assert_eq!(restarts.get(), 2);
         assert_eq!(fs::read_to_string(&path).unwrap(), "a\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn would_restart_tells_what_apply_does() {
+        let dir = test_dir("swayidle-would-restart");
+        let restarts = Rc::new(Cell::new(0));
+        let fail = Rc::new(Cell::new(false));
+        let mut swayidle = Swayidle::new(dir.join("swayidle.conf"), stand_in(&restarts, &fail));
+        assert!(swayidle.would_restart("a\n", false));
+        glib::MainContext::new()
+            .block_on(swayidle.apply("a\n".to_string(), false))
+            .unwrap();
+        assert!(!swayidle.would_restart("a\n", false));
+        assert!(swayidle.would_restart("a\n", true));
+        assert!(swayidle.would_restart("b\n", false));
+        assert_eq!(restarts.get(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 
