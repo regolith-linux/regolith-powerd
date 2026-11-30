@@ -19,12 +19,16 @@
 //!   what `loginctl lock-session` does; swayidle then starts the lock screen.
 //! - logind's `Unlock` signal (`loginctl unlock-session`) unlocks: the lock
 //!   screen gets the signal on which it unlocks and exits.
+//!
+//! The rest of the daemon follows the lock state through [`locked`] and
+//! [`lock_changes`].
 
 use glib::g_log;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -98,6 +102,33 @@ impl Default for Config {
 
 /// When the screen was locked, while it is.
 type LockedSince = Arc<Mutex<Option<Instant>>>;
+
+/// Whether the screen is locked, for the rest of the daemon.
+static LOCKED: AtomicBool = AtomicBool::new(false);
+/// Who in the daemon follows the lock state.
+static LOCK_WATCHERS: Mutex<Vec<async_channel::Sender<bool>>> = Mutex::new(Vec::new());
+
+/// Whether the screen is locked. Never, while `org.gnome.ScreenSaver`
+/// is not provided.
+pub fn locked() -> bool {
+    LOCKED.load(Ordering::SeqCst)
+}
+
+/// Every change of the lock state from now on: true when the screen gets
+/// locked, false when it gets unlocked.
+pub fn lock_changes() -> async_channel::Receiver<bool> {
+    let (send, receive) = async_channel::unbounded();
+    LOCK_WATCHERS.lock().unwrap().push(send);
+    receive
+}
+
+fn publish(locked: bool) {
+    LOCKED.store(locked, Ordering::SeqCst);
+    LOCK_WATCHERS
+        .lock()
+        .unwrap()
+        .retain(|watcher| watcher.try_send(locked).is_ok());
+}
 
 struct ScreenSaver {
     locked_since: LockedSince,
@@ -243,6 +274,9 @@ pub fn serve(session: &Connection, system: &Connection, config: Config) -> zbus:
             let changed = since.is_some() != locked;
             if changed {
                 *since = locked.then(Instant::now);
+                // Under the same lock: once GetActive answers, the rest of
+                // the daemon knows too.
+                publish(locked);
             }
             changed
         };
