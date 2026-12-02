@@ -1,4 +1,5 @@
-//! systemd-logind inhibitor locks taken by this daemon.
+//! systemd-logind inhibitor locks taken by this daemon, and the manager
+//! calls the power key makes.
 
 use zbus::zvariant::OwnedFd;
 use zbus::{dbus_proxy, Result};
@@ -13,6 +14,15 @@ pub const WHO: &str = "regolith-powerd";
 pub trait Logind {
     #[allow(non_snake_case)]
     fn Inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> zbus::Result<OwnedFd>;
+
+    fn can_suspend(&self) -> zbus::Result<String>;
+
+    fn can_hibernate(&self) -> zbus::Result<String>;
+
+    /// Sent with `true` before the machine goes to sleep and with `false`
+    /// once it has woken up again.
+    #[dbus_proxy(signal)]
+    fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
 }
 
 pub async fn setup_logind_inhibits() -> Result<OwnedFd> {

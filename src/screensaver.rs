@@ -99,6 +99,16 @@ impl Default for Config {
 /// When the screen was locked, while it is.
 type LockedSince = Arc<Mutex<Option<Instant>>>;
 
+/// The lock state that `GetActive` reports, for the rest of the daemon.
+#[derive(Clone, Default)]
+pub struct LockState(LockedSince);
+
+impl LockState {
+    pub fn is_locked(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+}
+
 struct ScreenSaver {
     locked_since: LockedSince,
     session: LoginSessionProxy<'static>,
@@ -189,10 +199,15 @@ fn unlock(pid: u32, locker: &Locker) {
 }
 
 /// Provide `org.gnome.ScreenSaver` on `session`, for the login session that
-/// logind's `auto` resolves to on `system`. Only returns if that cannot be
-/// set up; later D-Bus errors are logged.
-pub fn serve(session: &Connection, system: &Connection, config: Config) -> zbus::Result<()> {
-    let locked_since = LockedSince::default();
+/// logind's `auto` resolves to on `system`, keeping `state` up to date. Only
+/// returns if that cannot be set up; later D-Bus errors are logged.
+pub fn serve(
+    session: &Connection,
+    system: &Connection,
+    config: Config,
+    state: LockState,
+) -> zbus::Result<()> {
+    let LockState(locked_since) = state;
     let login = zbus::block_on(async {
         let path = LoginManagerProxy::new(system)
             .await?
@@ -263,13 +278,16 @@ pub fn serve(session: &Connection, system: &Connection, config: Config) -> zbus:
 }
 
 /// Provide `org.gnome.ScreenSaver` on the user's buses for the lifetime of
-/// the daemon, from a thread of its own.
-pub fn start() {
-    thread::spawn(|| {
+/// the daemon, from a thread of its own. The lock state it reports is
+/// returned.
+pub fn start() -> LockState {
+    let state = LockState::default();
+    let served = state.clone();
+    thread::spawn(move || {
         let result = zbus::block_on(async {
             Ok::<_, zbus::Error>((Connection::session().await?, Connection::system().await?))
         })
-        .and_then(|(session, system)| serve(&session, &system, Config::default()));
+        .and_then(|(session, system)| serve(&session, &system, Config::default(), served));
         if let Err(e) = result {
             g_log!(
                 glib::LogLevel::Warning,
@@ -277,6 +295,7 @@ pub fn start() {
             );
         }
     });
+    state
 }
 
 #[cfg(test)]
@@ -450,6 +469,8 @@ mod tests {
         })
         .unwrap();
 
+        let state = LockState::default();
+        let served = state.clone();
         let server_address = address.clone();
         thread::spawn(move || {
             zbus::block_on(async {
@@ -470,6 +491,7 @@ mod tests {
                         }],
                         interval: Duration::from_millis(100),
                     },
+                    served,
                 )
             })
             .unwrap();
@@ -511,9 +533,12 @@ mod tests {
         assert!(!zbus::block_on(client.get_active()).unwrap());
         assert_eq!(zbus::block_on(client.get_active_time()).unwrap(), 0);
 
+        assert!(!state.is_locked());
+
         // Lock goes through logind, which starts the lock screen.
         zbus::block_on(client.lock()).unwrap();
         expect(&mut changes, true);
+        assert!(state.is_locked());
         assert_eq!(log.lock().unwrap().locks, 1);
         wait_until("LockedHint", || log.lock().unwrap().hints == [true]);
 
@@ -521,6 +546,7 @@ mod tests {
         let ctxt = SignalContext::new(&login, SESSION_PATH).unwrap();
         zbus::block_on(FakeSession::unlock(&ctxt)).unwrap();
         expect(&mut changes, false);
+        assert!(!state.is_locked());
         wait_until("LockedHint", || log.lock().unwrap().hints == [true, false]);
 
         // SetActive(true) locks; SetActive(false) does not unlock.
