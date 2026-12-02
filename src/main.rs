@@ -2,7 +2,6 @@ use gio::{prelude::*, Application, ApplicationFlags};
 use glib::g_log;
 use gsettings_macro::gen_settings;
 use std::{cell::Cell, error::Error, mem::ManuallyDrop, rc::Rc, time::Duration};
-use swayipc;
 
 mod battery;
 mod end_session;
@@ -132,7 +131,7 @@ impl Manager {
 
         let send_reload_cb = || {
             let tx_cpy = send_reload_event.clone();
-            return move |_: &PowerSettings| request_reload(&tx_cpy);
+            move |_: &PowerSettings| request_reload(&tx_cpy)
         };
 
         self.power_settings
@@ -154,7 +153,7 @@ impl Manager {
             });
         let send_screensaver_reload_cb = || {
             let tx_cpy = send_reload_event.clone();
-            return move |_: &ScreensaverSettings| request_reload(&tx_cpy);
+            move |_: &ScreensaverSettings| request_reload(&tx_cpy)
         };
         self.screensaver_settings
             .connect_lock_enabled_changed(send_screensaver_reload_cb());
@@ -327,7 +326,7 @@ impl Manager {
     /// The command is a single line, so it can be joined with other commands
     /// by `;`, as in the before-sleep command.
     fn get_lock_cmd(locker: &str, wait: Duration) -> String {
-        let checks = (wait.as_millis() + 99) / 100;
+        let checks = wait.as_millis().div_ceil(100);
         format!(
             "{locker} & lock_pid=$!; i=0; \
              while [ $i -lt {checks} ] && kill -0 $lock_pid 2>/dev/null; do \
