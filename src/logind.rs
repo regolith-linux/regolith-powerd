@@ -1,5 +1,8 @@
 //! systemd-logind inhibitor locks taken by this daemon.
 
+use glib::g_log;
+use std::time::Duration;
+use zbus::export::futures_util::StreamExt;
 use zbus::zvariant::OwnedFd;
 use zbus::{dbus_proxy, Result};
 
@@ -13,6 +16,37 @@ pub const WHO: &str = "regolith-powerd";
 pub trait Logind {
     #[allow(non_snake_case)]
     fn Inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> zbus::Result<OwnedFd>;
+
+    /// Sent with `start` true before the system sleeps and false once it
+    /// has resumed.
+    #[dbus_proxy(signal)]
+    fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
+}
+
+/// Start the idle period over whenever the system resumes, as
+/// gnome-settings-daemon does: if the user stays away, the idle-action
+/// warning and the action come again, counted from the resume. swayidle
+/// only starts counting again on activity. Never returns: connection
+/// failures are logged and retried.
+pub async fn run_resume_watch(idle: crate::IdleState) {
+    loop {
+        let result: Result<()> = async {
+            let connection = zbus::Connection::system().await?;
+            let proxy = LogindProxy::new(&connection).await?;
+            let mut signals = proxy.receive_prepare_for_sleep().await?;
+            while let Some(signal) = signals.next().await {
+                if matches!(signal.args(), Ok(args) if !args.start) {
+                    idle.start_idle_period_over();
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            g_log!(glib::LogLevel::Warning, "Cannot follow system resumes: {e}");
+        }
+        glib::timeout_future(Duration::from_secs(5)).await;
+    }
 }
 
 pub async fn setup_logind_inhibits() -> Result<OwnedFd> {
