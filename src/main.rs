@@ -1,6 +1,7 @@
 use gio::{prelude::*, Application, ApplicationFlags};
 use glib::g_log;
 use gsettings_macro::gen_settings;
+use idle_warning::{IdleWarning, IdleWarnings, HIBERNATE_WARNING, LOGOUT_WARNING, SUSPEND_WARNING};
 use std::{
     cell::Cell,
     error::Error,
@@ -14,6 +15,7 @@ use swayipc;
 mod battery;
 mod end_session;
 mod idle_monitor;
+mod idle_warning;
 mod logind;
 mod monitor_labels;
 mod power_source;
@@ -27,18 +29,24 @@ mod prompter;
 mod secret_exchange;
 
 /// What decides the idle actions besides the settings: the power source
-/// (UPower's `OnBattery`) and whether a GNOME application inhibits suspend.
-/// gnome-settings-daemon re-arms its idle timers when either changes.
+/// (UPower's `OnBattery`) and whether a GNOME application inhibits suspend,
+/// logging out or idling. gnome-settings-daemon re-arms its idle timers when
+/// any of them changes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IdleContext {
     pub on_battery: bool,
     pub suspend_inhibited: bool,
+    pub logout_inhibited: bool,
+    pub idle_inhibited: bool,
 }
 
 /// Shared idle context plus a way to ask the manager to re-arm the timers.
 #[derive(Clone)]
 pub struct IdleState {
     context: Rc<Cell<IdleContext>>,
+    /// Whether the next reload starts the idle period over, see
+    /// [`Self::start_idle_period_over`].
+    fresh_period: Rc<Cell<bool>>,
     reload: async_channel::Sender<()>,
 }
 
@@ -46,6 +54,7 @@ impl IdleState {
     fn new(reload: async_channel::Sender<()>) -> Self {
         Self {
             context: Rc::new(Cell::new(IdleContext::default())),
+            fresh_period: Rc::new(Cell::new(false)),
             reload,
         }
     }
@@ -59,14 +68,34 @@ impl IdleState {
         request_reload(&self.reload);
     }
 
-    /// Change the context, and ask for a reload if it changed.
+    /// Change the context, and ask for a reload if it changed. A move
+    /// between power sources starts the idle period over, even when both
+    /// sources have the same settings.
     pub fn update(&self, f: impl FnOnce(&mut IdleContext)) {
-        let mut ctx = self.context.get();
+        let old = self.context.get();
+        let mut ctx = old;
         f(&mut ctx);
-        if ctx != self.context.get() {
+        if ctx != old {
             self.context.set(ctx);
+            if ctx.on_battery != old.on_battery {
+                self.fresh_period.set(true);
+            }
             self.request_reload();
         }
+    }
+
+    /// Start the idle period over, as after the system resumed: the action
+    /// of the sleep timeout and its warning count from now, even though
+    /// nothing swayidle runs has changed. swayidle itself only starts its
+    /// count again on activity.
+    pub fn start_idle_period_over(&self) {
+        self.fresh_period.set(true);
+        self.request_reload();
+    }
+
+    /// Whether a fresh idle period was asked for since the last call.
+    fn take_fresh_period(&self) -> bool {
+        self.fresh_period.replace(false)
     }
 }
 
@@ -177,29 +206,53 @@ impl Manager {
         self.session_settings
             .connect_idle_delay_changed(move |_| request_reload(&send_reload_event));
 
-        let mut sway_idle_child: Option<Child> = None;
-        let mut current_args: Option<Vec<String>> = None;
+        // Two swayidles: one for the screen (dim, blank, lock and the
+        // commands around a sleep cycle), one for the sleep-inactive action
+        // and its warning. A fresh idle period restarts only the second, so
+        // the screen's timeouts go on counting and none of their resume
+        // commands runs: a blanked screen stays blank, a dimmed one dimmed.
+        let mut screen = Swayidle::default();
+        let mut sleep = Swayidle::default();
+        let pids = SwayidlePids::new(swayidle_pid_path());
+        // Before any swayidle runs, so that none of its requests is missed.
+        let warnings = IdleWarnings::start();
         glib::spawn_future_local(async move {
+            // A swayidle that an earlier instance of the daemon left running
+            // when it died would go on idling next to ours. Its requests are
+            // ignored, and the warning it had up comes down as soon as it
+            // has been asked to stop.
+            reap_orphaned_swayidle(|| warnings.end_period()).await;
+            let mut first = true;
             while let Ok(_) = recv_reload_event.recv().await {
-                // Restarting swayidle starts its idle count again, so keep
-                // the running one when nothing it runs has changed (for
-                // example a power-source change with the same action).
-                let running = sway_idle_child
-                    .as_mut()
-                    .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
-                if running && current_args.as_ref() == Some(&self.get_swayidle_args()) {
+                let fresh_period = self.idle.take_fresh_period();
+                let screen_args = self.get_screen_swayidle_args();
+                if !screen.keeps(Some(&screen_args), false) {
+                    screen.restart(Some(screen_args), &pids);
+                }
+                let timeout = self.sleep_timeout_in_use();
+                let sleep_args = timeout
+                    .as_ref()
+                    .map(|t| Self::get_sleep_swayidle_args(t, &warnings));
+                if !first && sleep.keeps(sleep_args.as_ref(), fresh_period) {
                     continue;
                 }
-                if let Some(mut prev_child) = sway_idle_child.take() {
-                    stop_swayidle(&mut prev_child).await;
+                first = false;
+                // The idle period of the sleep action ends here. The old
+                // swayidle is asked to stop and is reaped in the background;
+                // the new one starts at once, so that the new idle period,
+                // and the warning and action in it, count from this moment.
+                // The warning of the old idle period comes down now, or, if
+                // its Notify call has not been answered yet, as soon as it
+                // is. The old swayidle's own close request, when it gets to
+                // the warning's resume command, is ignored then; it never
+                // comes when swayidle has to be killed, nor once an idle
+                // inhibitor made it drop the timeouts that had fired
+                // (swayidle runs no resume command for those).
+                sleep.stop(&pids);
+                warnings.end_period();
+                if let Some(pid) = sleep.restart(sleep_args, &pids) {
+                    warnings.follow(pid, timeout.as_ref().and_then(|t| t.warning.as_ref()));
                 }
-                let swayidle_args = self.get_swayidle_args();
-                current_args = Some(swayidle_args.clone());
-                let child = Command::new("swayidle")
-                    .arg("-w")
-                    .args(swayidle_args)
-                    .spawn();
-                sway_idle_child = child.ok();
                 g_log!(glib::LogLevel::Info, "Swayidle Reloaded");
             }
         });
@@ -207,7 +260,9 @@ impl Manager {
         Ok(())
     }
 
-    fn get_swayidle_args(&self) -> Vec<String> {
+    /// The arguments of the swayidle for the screen: dim, blank, lock and
+    /// locked blank, and the commands around a sleep cycle and on lock.
+    fn get_screen_swayidle_args(&self) -> Vec<String> {
         let mut args = Vec::new();
         let display_off = DISPLAY_OFF.to_owned();
         let display_on = DISPLAY_ON.to_owned();
@@ -266,23 +321,39 @@ impl Manager {
         // While the screen is locked, turn it off soon, whatever idle-delay
         // is set to
         args.append(&mut blank_while_locked_args());
+        args.append(&mut Self::get_sleep_cycle_args(&locks, lock_screen));
+        args
+    }
 
-        if let Some(sleep) = Self::sleep_timeout(
-            self.idle.get(),
-            self.power_settings.sleep_inactive_ac_type(),
-            self.power_settings.sleep_inactive_ac_timeout(),
-            self.power_settings.sleep_inactive_battery_type(),
-            self.power_settings.sleep_inactive_battery_timeout(),
-        ) {
-            let mut swayidle_timeout_args = Self::get_timeout_cmd(sleep.timeout, sleep.action);
-            args.append(&mut swayidle_timeout_args);
-
-            if let Some(resume_action) = sleep.resume {
-                let mut swayidle_resume_args = Self::get_resume_cmd(resume_action);
-                args.append(&mut swayidle_resume_args);
-            }
+    /// The arguments of the swayidle for the sleep-inactive action
+    /// `sleep`: its warning, if it has one, and the action itself.
+    fn get_sleep_swayidle_args(sleep: &SleepTimeout, warnings: &IdleWarnings) -> Vec<String> {
+        let mut args = Vec::new();
+        // The warning comes ahead of the action's own timeout, which puts it
+        // up first with the shortest timeouts, where both fall on the same
+        // second.
+        if let Some(warning) = sleep.warning.as_ref() {
+            let mut swayidle_warning_args =
+                Self::get_timeout_cmd(warning.delay, &warnings.warning_cmd());
+            let mut swayidle_warning_resume_args = Self::get_resume_cmd(&warnings.close_cmd());
+            args.append(&mut swayidle_warning_args);
+            args.append(&mut swayidle_warning_resume_args);
         }
+        let mut swayidle_timeout_args = Self::get_timeout_cmd(sleep.timeout, sleep.action);
+        args.append(&mut swayidle_timeout_args);
+        if let Some(resume_action) = sleep.resume {
+            let mut swayidle_resume_args = Self::get_resume_cmd(resume_action);
+            args.append(&mut swayidle_resume_args);
+        }
+        args
+    }
 
+    /// The commands that run around a sleep cycle, and on lock if `locks`
+    /// say so, for the swayidle of the screen.
+    fn get_sleep_cycle_args(locks: &LockTriggers, lock_screen: String) -> Vec<String> {
+        let mut args = Vec::new();
+        let display_off = DISPLAY_OFF.to_owned();
+        let display_on = DISPLAY_ON.to_owned();
         let pause_audio = format!("playerctl -a pause");
         let before_sleep = if locks.before_sleep {
             format!("{display_off};{lock_screen};{pause_audio};sleep 1")
@@ -311,17 +382,39 @@ impl Manager {
         !has_key || self.screensaver_settings.boolean(LOCK_ON_SUSPEND_KEY)
     }
 
+    /// The sleep-inactive timeout for the current settings and context, see
+    /// [`Self::sleep_timeout`].
+    fn sleep_timeout_in_use(&self) -> Option<SleepTimeout> {
+        Self::sleep_timeout(
+            self.idle.get(),
+            self.power_settings.sleep_inactive_ac_type(),
+            self.power_settings.sleep_inactive_ac_timeout(),
+            self.power_settings.sleep_inactive_battery_type(),
+            self.power_settings.sleep_inactive_battery_timeout(),
+        )
+    }
+
     /// The sleep-inactive timeout swayidle arms. Like gnome-settings-daemon,
     /// only the one of the power source in use is armed; the manager re-arms
     /// the timers when the source changes. None when there is nothing to
-    /// arm: the type is nothing (or interactive), or the timeout is 0, which
-    /// means never.
+    /// arm: the type is nothing, or the timeout is 0, which means never.
     ///
     /// A suspend or hibernate action is left out while a GNOME application
     /// inhibits suspend: that inhibition holds back automatic suspend only,
     /// so logind's lock for it is weak and explicit requests (power button,
-    /// keybinding) still go through. The manager re-arms the timers when the
-    /// inhibitor goes away.
+    /// keybinding) still go through. Likewise a logout action is left out
+    /// while an application inhibits logging out (an editor with unsaved
+    /// work). The manager re-arms the timers when the inhibitor goes away.
+    ///
+    /// While an application inhibits idling nothing idles at all. swayidle
+    /// holds its timeouts back then by itself, through logind's idle lock,
+    /// but it drops the ones that already fired without running their
+    /// resume commands, so a warning showing would stay up. Leaving the
+    /// timeout out restarts swayidle instead, which withdraws the warning,
+    /// and once the inhibitor goes away the idle period starts over.
+    ///
+    /// Suspend, hibernate and logout come with a warning at half the
+    /// timeout, see [`IdleWarning`].
     fn sleep_timeout(
         ctx: IdleContext,
         ac_type: SleepInactiveAcType,
@@ -329,28 +422,41 @@ impl Manager {
         battery_type: SleepInactiveBatteryType,
         battery_timeout: i32,
     ) -> Option<SleepTimeout> {
-        let ((action, resume), timeout, sleeps) = if ctx.on_battery {
+        let ((action, resume), texts, timeout, sleeps, logs_out) = if ctx.on_battery {
             use SleepInactiveBatteryType::*;
             (
                 Self::battery_sleep_cmds(battery_type),
+                Self::battery_warning_texts(battery_type),
                 battery_timeout,
                 matches!(battery_type, Suspend | Hibernate),
+                matches!(battery_type, Logout),
             )
         } else {
             use SleepInactiveAcType::*;
             (
                 Self::ac_sleep_cmds(ac_type),
+                Self::ac_warning_texts(ac_type),
                 ac_timeout,
                 matches!(ac_type, Suspend | Hibernate),
+                matches!(ac_type, Logout),
             )
         };
-        if sleeps && ctx.suspend_inhibited {
+        if ctx.idle_inhibited
+            || (sleeps && ctx.suspend_inhibited)
+            || (logs_out && ctx.logout_inhibited)
+        {
             return None;
         }
+        let timeout = u32::try_from(timeout).ok().filter(|t| *t > 0)?;
         Some(SleepTimeout {
-            timeout: u32::try_from(timeout).ok().filter(|t| *t > 0)?,
+            timeout,
             action: action?,
             resume,
+            warning: texts.map(|(summary, body)| IdleWarning {
+                delay: IdleWarning::delay(timeout),
+                summary,
+                body,
+            }),
         })
     }
 
@@ -364,8 +470,7 @@ impl Manager {
             Blank => (Some(DISPLAY_OFF), Some(DISPLAY_ON)),
             Shutdown => (Some("poweroff"), None),
             Logout => (Some("gnome-session-quit --no-prompt"), None),
-            // TODO: Show some gui prompt to the user; until then, do nothing
-            Interactive => (None, None),
+            Interactive => (Some(ASK_TO_POWER_OFF), None),
             _ => (None, None),
         }
     }
@@ -381,9 +486,34 @@ impl Manager {
             Blank => (Some(DISPLAY_OFF), Some(DISPLAY_ON)),
             Shutdown => (Some("poweroff"), None),
             Logout => (Some("gnome-session-quit --no-prompt"), None),
-            // TODO: Show some gui prompt to the user; until then, do nothing
-            Interactive => (None, None),
+            Interactive => (Some(ASK_TO_POWER_OFF), None),
             _ => (None, None),
+        }
+    }
+
+    /// The warning texts for the sleep-inactive type on AC, (summary, body),
+    /// or None if it does not warn.
+    fn ac_warning_texts(action: SleepInactiveAcType) -> Option<(&'static str, &'static str)> {
+        use SleepInactiveAcType::*;
+        match action {
+            Suspend => Some(SUSPEND_WARNING),
+            Hibernate => Some(HIBERNATE_WARNING),
+            Logout => Some(LOGOUT_WARNING),
+            _ => None,
+        }
+    }
+
+    /// The warning texts for the sleep-inactive type on battery, as
+    /// [`Self::ac_warning_texts`].
+    fn battery_warning_texts(
+        action: SleepInactiveBatteryType,
+    ) -> Option<(&'static str, &'static str)> {
+        use SleepInactiveBatteryType::*;
+        match action {
+            Suspend => Some(SUSPEND_WARNING),
+            Hibernate => Some(HIBERNATE_WARNING),
+            Logout => Some(LOGOUT_WARNING),
+            _ => None,
         }
     }
 
@@ -423,6 +553,84 @@ impl Manager {
     }
 }
 
+/// One of the swayidles [`Manager::run`] keeps running, with its arguments.
+#[derive(Default)]
+struct Swayidle {
+    child: Option<Child>,
+    args: Option<Vec<String>>,
+}
+
+impl Swayidle {
+    fn running(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    }
+
+    /// Whether a reload that wants it running with `args` (None: not at
+    /// all) keeps it as it is, see [`keeps_swayidle`].
+    fn keeps(&mut self, args: Option<&Vec<String>>, fresh_period: bool) -> bool {
+        let running = self.running();
+        keeps_swayidle(
+            running,
+            self.args.as_ref() == args,
+            fresh_period,
+            args.is_some(),
+        )
+    }
+
+    /// Ask it to stop. It runs the resume commands of the timeouts that
+    /// fired on its own time, and is reaped in the background.
+    fn stop(&mut self, pids: &SwayidlePids) {
+        self.args = None;
+        if let Some(prev_child) = self.child.take() {
+            ask_swayidle_to_stop(&prev_child);
+            let deadline = std::time::Instant::now() + SWAYIDLE_STOP_WAIT;
+            let pids = pids.clone();
+            glib::spawn_future_local(async move {
+                let pid = prev_child.id();
+                reap_swayidle(prev_child, deadline).await;
+                pids.remove(pid);
+            });
+        }
+    }
+
+    /// Stop it, and start it again with `args` (None: not at all); the pid
+    /// of the new one.
+    fn restart(&mut self, args: Option<Vec<String>>, pids: &SwayidlePids) -> Option<u32> {
+        self.stop(pids);
+        let args = args?;
+        let child = Command::new("swayidle").arg("-w").args(&args).spawn();
+        self.args = Some(args);
+        self.child = child
+            .map_err(|e| println!("Cannot start swayidle: {e}"))
+            .ok();
+        let pid = self.child.as_ref()?.id();
+        pids.add(pid);
+        Some(pid)
+    }
+}
+
+/// Whether a reload keeps a swayidle as it is rather than restarting (or
+/// stopping) it, given whether it is `running`, whether its arguments are
+/// `unchanged`, whether a fresh idle period was asked for, and whether it
+/// is `wanted` at all.
+///
+/// Restarting swayidle starts its idle count again, so a running one is
+/// kept when nothing it runs has changed. The swayidle of the sleep-inactive
+/// action is restarted for a fresh idle period too (a power-source move,
+/// the system resuming): then the action, and its warning if it has one,
+/// count from now, and a warning showing is withdrawn. That holds for the
+/// actions without a warning too: an `interactive` action asks again a full
+/// timeout after a resume. One that is not wanted is kept only if it is
+/// not running.
+fn keeps_swayidle(running: bool, unchanged: bool, fresh_period: bool, wanted: bool) -> bool {
+    if !wanted {
+        return !running;
+    }
+    running && unchanged && !fresh_period
+}
+
 /// Ask [`Manager::run`] to restart swayidle with the current settings.
 ///
 /// Never blocks. The receiver runs on this same main context, so waiting
@@ -437,8 +645,48 @@ fn request_reload(reload: &async_channel::Sender<()>) {
 
 #[cfg(test)]
 mod reload_tests {
-    use super::request_reload;
+    use super::{keeps_swayidle, request_reload, IdleState};
     use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn swayidle_is_restarted_for_changes_and_fresh_idle_periods() {
+        // running, unchanged, fresh period, wanted -> kept
+        assert!(keeps_swayidle(true, true, false, true));
+        assert!(!keeps_swayidle(true, true, true, true));
+        assert!(!keeps_swayidle(true, false, false, true));
+        assert!(!keeps_swayidle(false, true, false, true));
+        // One not wanted (no sleep action armed) is stopped, and not
+        // started for a fresh period.
+        assert!(!keeps_swayidle(true, true, false, false));
+        assert!(!keeps_swayidle(true, false, true, false));
+        assert!(keeps_swayidle(false, true, true, false));
+        assert!(keeps_swayidle(false, false, false, false));
+    }
+
+    #[test]
+    fn a_power_source_move_or_a_resume_starts_the_idle_period_over() {
+        let (send, recv) = async_channel::bounded(1);
+        let idle = IdleState::new(send);
+        // Other context changes reload without a fresh period.
+        idle.update(|c| c.suspend_inhibited = true);
+        assert_eq!(recv.try_recv(), Ok(()));
+        assert!(!idle.take_fresh_period());
+        idle.update(|c| c.idle_inhibited = true);
+        assert_eq!(recv.try_recv(), Ok(()));
+        assert!(!idle.take_fresh_period());
+        // A source move does, once.
+        idle.update(|c| c.on_battery = true);
+        assert_eq!(recv.try_recv(), Ok(()));
+        assert!(idle.take_fresh_period());
+        assert!(!idle.take_fresh_period());
+        // The same source again is no change at all.
+        idle.update(|c| c.on_battery = true);
+        assert!(recv.try_recv().is_err());
+        assert!(!idle.take_fresh_period());
+        idle.start_idle_period_over();
+        assert_eq!(recv.try_recv(), Ok(()));
+        assert!(idle.take_fresh_period());
+    }
 
     #[test]
     fn reload_requests_never_block_and_coalesce() {
@@ -461,6 +709,39 @@ mod reload_tests {
         // Once it has been taken, the next request queues a new one.
         request_reload(&send);
         assert_eq!(recv.try_recv(), Ok(()));
+    }
+}
+
+/// The interactive idle action: ask gnome-session to power off, which asks
+/// the user first through the end-session dialog, as gnome-settings-daemon
+/// does. gnome-session answers the call only once the session ends or the
+/// user cancels, and swayidle waits for its commands, so no answer is
+/// waited for.
+const ASK_TO_POWER_OFF: &str = "busctl --user --expect-reply=no call \
+     org.gnome.SessionManager /org/gnome/SessionManager \
+     org.gnome.SessionManager Shutdown";
+
+#[cfg(test)]
+mod interactive_tests {
+    use super::ASK_TO_POWER_OFF;
+    use std::process::Command;
+
+    #[test]
+    fn interactive_asks_the_session_to_power_off_without_waiting() {
+        // busctl stands in as a shell function that prints its arguments,
+        // each in brackets.
+        let busctl = "busctl() { for arg in \"$@\"; do printf '[%s]' \"$arg\"; done; }\n";
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(format!("{busctl}{ASK_TO_POWER_OFF}"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "[--user][--expect-reply=no][call][org.gnome.SessionManager]\
+             [/org/gnome/SessionManager][org.gnome.SessionManager][Shutdown]"
+        );
     }
 }
 
@@ -861,24 +1142,32 @@ const LOCKER: &str = concat!(
     "exec gtklock -d; }"
 );
 
-/// Stop a swayidle started by [`Manager::run`] and reap it.
+/// Ask a swayidle started by [`Manager::run`] to stop, with SIGTERM.
 ///
 /// On SIGTERM swayidle runs the resume command of every timeout that has
 /// fired, which restores the brightness and turns the outputs back on, and
 /// then exits. SIGKILL skips that: a reload while the screen was dimmed or
 /// off left it that way, and the next dim then saved the dimmed brightness
-/// as the one to restore. If swayidle has not exited after 5 seconds it is
-/// killed.
-async fn stop_swayidle(child: &mut Child) {
+/// as the one to restore. [`reap_swayidle`] waits for it, and kills it only
+/// if it takes too long.
+fn ask_swayidle_to_stop(child: &Child) {
     // SAFETY: kill(2) has no memory-safety requirements. The child has not
     // been reaped yet, so its pid cannot have been reused.
     if unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) } != 0 {
         println!("Cannot stop swayidle: {}", std::io::Error::last_os_error());
     }
-    for _ in 0..50 {
+}
+
+/// Reap a swayidle that was asked to stop, killing it if it has not exited
+/// by `deadline`. Polls, so that it does not block the main context.
+async fn reap_swayidle(mut child: Child, deadline: std::time::Instant) {
+    loop {
         match child.try_wait() {
             Ok(Some(_)) => return,
-            Ok(None) => glib::timeout_future(std::time::Duration::from_millis(100)).await,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                glib::timeout_future(std::time::Duration::from_millis(50)).await
+            }
+            Ok(None) => break,
             Err(e) => {
                 println!("Cannot wait for swayidle: {e}");
                 break;
@@ -891,43 +1180,210 @@ async fn stop_swayidle(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// How long a swayidle asked to stop may take to run its resume commands
+/// and exit before it is killed.
+const SWAYIDLE_STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// The file in the runtime directory that holds the pids of the swayidles
+/// [`Manager::run`] started and has not reaped yet, one per line: the one
+/// running and any still stopping. Should the daemon die without stopping
+/// them, they live on, and the next instance of the daemon stops them (see
+/// [`reap_orphaned_swayidle`]).
+const SWAYIDLE_PID_FILE: &str = "regolith-powerd-swayidle.pid";
+
+fn swayidle_pid_path() -> std::path::PathBuf {
+    glib::user_runtime_dir().join(SWAYIDLE_PID_FILE)
+}
+
+/// The swayidles started and not reaped yet, kept in [`SWAYIDLE_PID_FILE`].
+#[derive(Clone)]
+struct SwayidlePids {
+    path: Rc<std::path::PathBuf>,
+    pids: Rc<std::cell::RefCell<Vec<u32>>>,
+}
+
+impl SwayidlePids {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path: Rc::new(path),
+            pids: Rc::default(),
+        }
+    }
+
+    /// Keep the pid of a swayidle just started.
+    fn add(&self, pid: u32) {
+        self.pids.borrow_mut().push(pid);
+        self.save();
+    }
+
+    /// Forget the pid of a swayidle that was reaped.
+    fn remove(&self, pid: u32) {
+        self.pids.borrow_mut().retain(|p| *p != pid);
+        self.save();
+    }
+
+    fn save(&self) {
+        let pids = self.pids.borrow();
+        let result = if pids.is_empty() {
+            match std::fs::remove_file(&*self.path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
+        } else {
+            let text: String = pids.iter().map(|pid| format!("{pid}\n")).collect();
+            std::fs::write(&*self.path, text)
+        };
+        if let Err(e) = result {
+            g_log!(
+                glib::LogLevel::Warning,
+                "Cannot record the pids of swayidle: {e}"
+            );
+        }
+    }
+}
+
+/// Whether `pid` is a swayidle of this user that has not exited yet (a
+/// zombie has: it runs nothing any more, whether or not it is reaped).
+fn is_live_swayidle(pid: libc::pid_t) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let proc_dir = format!("/proc/{pid}");
+    // SAFETY: getuid(2) cannot fail and has no memory-safety requirements.
+    let uid = unsafe { libc::getuid() };
+    if !std::fs::metadata(&proc_dir).is_ok_and(|m| m.uid() == uid) {
+        return false;
+    }
+    let Ok(stat) = std::fs::read_to_string(format!("{proc_dir}/stat")) else {
+        return false;
+    };
+    // "pid (comm) state ...": the name may hold spaces and parentheses.
+    let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+        return false;
+    };
+    let state = stat[close + 1..].trim_start().chars().next();
+    &stat[open + 1..close] == "swayidle" && !matches!(state, Some('Z' | 'X') | None)
+}
+
+/// Stop the swayidles that an earlier instance of the daemon started and
+/// left running when it died, as recorded in [`SWAYIDLE_PID_FILE`]. Left
+/// alone they would go on idling next to the new instance's swayidle:
+/// every idle period would see their action twice.
+///
+/// They are stopped with SIGTERM first, so that they restore the screen,
+/// then `while_exiting` runs (closing the warning they had up), and any
+/// that has not exited 5 seconds after the SIGTERM is killed. They are not this
+/// process's children, so they cannot be reaped here; one is gone once it
+/// is a zombie. `while_exiting` runs only if there was such a swayidle.
+async fn reap_orphaned_swayidle(while_exiting: impl FnOnce()) {
+    reap_orphaned_swayidle_from(&swayidle_pid_path(), while_exiting).await
+}
+
+/// [`reap_orphaned_swayidle`], with the pids read from `path`.
+async fn reap_orphaned_swayidle_from(path: &std::path::Path, while_exiting: impl FnOnce()) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let _ = std::fs::remove_file(path);
+    let own = std::process::id() as libc::pid_t;
+    let mut pids: Vec<libc::pid_t> = text
+        .lines()
+        .filter_map(|line| line.trim().parse::<libc::pid_t>().ok())
+        .filter(|pid| *pid > 0 && *pid != own && is_live_swayidle(*pid))
+        .collect();
+    if pids.is_empty() {
+        return;
+    }
+    for pid in &pids {
+        g_log!(
+            glib::LogLevel::Info,
+            "Stopping swayidle {pid}, left by an earlier instance"
+        );
+        // SAFETY: kill(2) has no memory-safety requirements.
+        unsafe { libc::kill(*pid, libc::SIGTERM) };
+    }
+    let deadline = std::time::Instant::now() + SWAYIDLE_STOP_WAIT;
+    while_exiting();
+    loop {
+        pids.retain(|pid| is_live_swayidle(*pid));
+        if pids.is_empty() || std::time::Instant::now() >= deadline {
+            break;
+        }
+        glib::timeout_future(Duration::from_millis(20)).await;
+    }
+    for pid in pids {
+        // SAFETY: as above.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+}
+
 /// A sleep-inactive timeout for swayidle: after `timeout` seconds idle run
-/// `action`, and `resume` when the user comes back.
+/// `action`, and `resume` when the user comes back. `warning`, if any, goes
+/// up before.
 #[derive(Debug, PartialEq)]
 struct SleepTimeout {
     timeout: u32,
     action: &'static str,
     resume: Option<&'static str>,
+    warning: Option<IdleWarning>,
 }
 
 #[cfg(test)]
 mod idle_tests {
     use super::{
-        IdleContext, IdleState, Manager, SleepInactiveAcType as Ac,
-        SleepInactiveBatteryType as Battery, SleepTimeout, DISPLAY_OFF, DISPLAY_ON,
+        IdleContext, IdleState, IdleWarning, Manager, SleepInactiveAcType as Ac,
+        SleepInactiveBatteryType as Battery, SleepTimeout, ASK_TO_POWER_OFF, DISPLAY_OFF,
+        DISPLAY_ON, HIBERNATE_WARNING, LOGOUT_WARNING, SUSPEND_WARNING,
     };
 
     const ON_AC: IdleContext = IdleContext {
         on_battery: false,
         suspend_inhibited: false,
+        logout_inhibited: false,
+        idle_inhibited: false,
     };
     const ON_BATTERY: IdleContext = IdleContext {
         on_battery: true,
         suspend_inhibited: false,
+        logout_inhibited: false,
+        idle_inhibited: false,
     };
 
-    #[test]
-    fn only_the_sleep_action_of_the_power_source_in_use_is_armed() {
-        let suspend = |timeout| SleepTimeout {
+    fn warning(delay: u32, (summary, body): (&'static str, &'static str)) -> Option<IdleWarning> {
+        Some(IdleWarning {
+            delay,
+            summary,
+            body,
+        })
+    }
+
+    fn suspend(timeout: u32) -> SleepTimeout {
+        SleepTimeout {
             timeout,
             action: "systemctl suspend",
             resume: None,
-        };
-        let blank = |timeout| SleepTimeout {
+            warning: warning(timeout / 2, SUSPEND_WARNING),
+        }
+    }
+
+    fn logout(timeout: u32) -> SleepTimeout {
+        SleepTimeout {
+            timeout,
+            action: "gnome-session-quit --no-prompt",
+            resume: None,
+            warning: warning(timeout / 2, LOGOUT_WARNING),
+        }
+    }
+
+    fn blank(timeout: u32) -> SleepTimeout {
+        SleepTimeout {
             timeout,
             action: DISPLAY_OFF,
             resume: Some(DISPLAY_ON),
-        };
+            warning: None,
+        }
+    }
+
+    #[test]
+    fn only_the_sleep_action_of_the_power_source_in_use_is_armed() {
         assert_eq!(
             Manager::sleep_timeout(ON_AC, Ac::Suspend, 1200, Battery::Blank, 300),
             Some(suspend(1200))
@@ -962,6 +1418,8 @@ mod idle_tests {
         let inhibited = |on_battery| IdleContext {
             on_battery,
             suspend_inhibited: true,
+            logout_inhibited: false,
+            idle_inhibited: false,
         };
         for ctx in [inhibited(false), inhibited(true)] {
             for (ac, battery) in [
@@ -972,23 +1430,134 @@ mod idle_tests {
             }
         }
         // The other actions go on.
-        let blank = SleepTimeout {
-            timeout: 60,
-            action: DISPLAY_OFF,
-            resume: Some(DISPLAY_ON),
-        };
         assert_eq!(
             Manager::sleep_timeout(inhibited(false), Ac::Blank, 60, Battery::Suspend, 30),
-            Some(blank)
+            Some(blank(60))
         );
-        let logout = SleepTimeout {
-            timeout: 30,
-            action: "gnome-session-quit --no-prompt",
-            resume: None,
-        };
         assert_eq!(
             Manager::sleep_timeout(inhibited(true), Ac::Suspend, 60, Battery::Logout, 30),
-            Some(logout)
+            Some(logout(30))
+        );
+    }
+
+    #[test]
+    fn idle_logout_is_held_back_while_logging_out_is_inhibited() {
+        let inhibited = |on_battery| IdleContext {
+            on_battery,
+            suspend_inhibited: false,
+            logout_inhibited: true,
+            idle_inhibited: false,
+        };
+        assert_eq!(
+            Manager::sleep_timeout(inhibited(false), Ac::Logout, 60, Battery::Logout, 60),
+            None
+        );
+        assert_eq!(
+            Manager::sleep_timeout(inhibited(true), Ac::Logout, 60, Battery::Logout, 60),
+            None
+        );
+        // Suspend and hibernate follow the suspend inhibitor only.
+        assert_eq!(
+            Manager::sleep_timeout(inhibited(false), Ac::Suspend, 60, Battery::Logout, 60),
+            Some(suspend(60))
+        );
+        assert_eq!(
+            Manager::sleep_timeout(inhibited(true), Ac::Logout, 60, Battery::Blank, 60),
+            Some(blank(60))
+        );
+    }
+
+    #[test]
+    fn nothing_idles_while_idling_is_inhibited() {
+        let inhibited = |on_battery| IdleContext {
+            on_battery,
+            suspend_inhibited: false,
+            logout_inhibited: false,
+            idle_inhibited: true,
+        };
+        for ctx in [inhibited(false), inhibited(true)] {
+            for (ac, battery) in [
+                (Ac::Suspend, Battery::Suspend),
+                (Ac::Hibernate, Battery::Hibernate),
+                (Ac::Logout, Battery::Logout),
+                (Ac::Interactive, Battery::Interactive),
+                (Ac::Blank, Battery::Blank),
+                (Ac::Shutdown, Battery::Shutdown),
+            ] {
+                assert_eq!(Manager::sleep_timeout(ctx, ac, 60, battery, 60), None);
+            }
+        }
+    }
+
+    #[test]
+    fn suspend_hibernate_and_logout_warn_at_half_the_timeout() {
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Hibernate, 7, Battery::Nothing, 0),
+            Some(SleepTimeout {
+                timeout: 7,
+                action: "systemctl hibernate",
+                resume: None,
+                warning: warning(3, HIBERNATE_WARNING),
+            })
+        );
+        assert_eq!(
+            Manager::sleep_timeout(ON_BATTERY, Ac::Nothing, 0, Battery::Hibernate, 1200),
+            Some(SleepTimeout {
+                timeout: 1200,
+                action: "systemctl hibernate",
+                resume: None,
+                warning: warning(600, HIBERNATE_WARNING),
+            })
+        );
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Logout, 6, Battery::Suspend, 8),
+            Some(logout(6))
+        );
+        assert_eq!(
+            Manager::sleep_timeout(ON_BATTERY, Ac::Logout, 6, Battery::Suspend, 8),
+            Some(suspend(8))
+        );
+        // Never sooner than a second.
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Suspend, 1, Battery::Nothing, 0)
+                .and_then(|s| s.warning)
+                .map(|w| w.delay),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn blank_shutdown_and_interactive_do_not_warn() {
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Blank, 60, Battery::Nothing, 0),
+            Some(blank(60))
+        );
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Shutdown, 60, Battery::Nothing, 0),
+            Some(SleepTimeout {
+                timeout: 60,
+                action: "poweroff",
+                resume: None,
+                warning: None,
+            })
+        );
+        let interactive = Some(SleepTimeout {
+            timeout: 60,
+            action: ASK_TO_POWER_OFF,
+            resume: None,
+            warning: None,
+        });
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Interactive, 60, Battery::Nothing, 0),
+            interactive
+        );
+        assert_eq!(
+            Manager::sleep_timeout(ON_BATTERY, Ac::Nothing, 0, Battery::Interactive, 60),
+            interactive
+        );
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Interactive, 0, Battery::Nothing, 0),
+            None
         );
     }
 
@@ -1202,6 +1771,9 @@ fn main() {
     let idle = manager.idle_state();
     glib::spawn_future_local(session::run_inhibits(session_settings, idle.clone()));
 
+    // Start the idle period over when the system resumes.
+    glib::spawn_future_local(logind::run_resume_watch(idle.clone()));
+
     // Follow the power source, as gnome-settings-daemon does through UPower.
     glib::spawn_future_local(power_source::run(idle));
 
@@ -1229,7 +1801,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{stop_swayidle, Manager, LOCKER};
+    use super::{
+        ask_swayidle_to_stop, reap_orphaned_swayidle_from, reap_swayidle, Manager, SwayidlePids,
+        LOCKER, SWAYIDLE_STOP_WAIT,
+    };
     use std::{
         fs,
         os::unix::fs::{symlink, PermissionsExt},
@@ -1329,29 +1904,166 @@ mod tests {
         child
     }
 
+    /// Stop `child` as [`super::Manager::run`] does.
+    fn stop_swayidle(child: std::process::Child) {
+        ask_swayidle_to_stop(&child);
+        let deadline = Instant::now() + SWAYIDLE_STOP_WAIT;
+        glib::MainContext::new().block_on(reap_swayidle(child, deadline));
+    }
+
+    /// Whether process `pid` is gone (exited and reaped).
+    fn gone(pid: u32) -> bool {
+        !Path::new(&format!("/proc/{pid}")).exists()
+    }
+
     #[test]
     fn stop_swayidle_lets_it_run_its_resume_commands() {
         let dir = test_dir("stop-term");
-        let mut child = fake_swayidle(&dir, "echo resumed > resumed; exit 0");
-        glib::MainContext::new().block_on(stop_swayidle(&mut child));
+        let child = fake_swayidle(&dir, "echo resumed > resumed; exit 0");
+        let pid = child.id();
+        stop_swayidle(child);
         assert_eq!(
             fs::read_to_string(dir.join("resumed")).unwrap().trim(),
             "resumed"
         );
         // Reaped: no zombie is left behind.
-        assert!(child.try_wait().unwrap().is_some());
+        assert!(gone(pid));
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn stop_swayidle_kills_it_when_it_does_not_exit() {
         let dir = test_dir("stop-kill");
-        let mut child = fake_swayidle(&dir, "echo ignored > ignored");
+        let child = fake_swayidle(&dir, "echo ignored > ignored");
+        let pid = child.id();
         let start = Instant::now();
-        glib::MainContext::new().block_on(stop_swayidle(&mut child));
-        assert!(start.elapsed() < Duration::from_secs(8));
+        stop_swayidle(child);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
         assert!(dir.join("ignored").exists());
-        assert!(child.try_wait().unwrap().is_some());
+        assert!(gone(pid));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn asking_swayidle_to_stop_does_not_wait_for_its_resume_commands() {
+        // A swayidle whose resume commands take a while: the next one can
+        // start before they are done.
+        let dir = test_dir("stop-no-wait");
+        let child = fake_swayidle(&dir, "sleep 1; echo resumed > resumed; exit 0");
+        let pid = child.id();
+        let start = Instant::now();
+        ask_swayidle_to_stop(&child);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(!dir.join("resumed").exists());
+        glib::MainContext::new().block_on(reap_swayidle(child, start + SWAYIDLE_STOP_WAIT));
+        assert!(dir.join("resumed").exists());
+        assert!(gone(pid));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_pids_of_swayidles_not_reaped_yet_are_recorded() {
+        let dir = test_dir("pids");
+        let path = dir.join("swayidle.pid");
+        let pids = SwayidlePids::new(path.clone());
+        pids.add(11);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "11\n");
+        // A new one starts while the old one is still stopping.
+        pids.clone().add(12);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "11\n12\n");
+        pids.remove(11);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "12\n");
+        pids.remove(12);
+        assert!(!path.exists());
+        pids.remove(12);
+        assert!(!path.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A process named swayidle, as the daemon starts it, running `on_term`
+    /// on SIGTERM. Its name comes from a symlink to sh, which, unlike a file
+    /// just written, cannot fail to execute with ETXTBSY.
+    fn named_swayidle(dir: &PathBuf, on_term: &str) -> std::process::Child {
+        let script = dir.join("idle.sh");
+        fs::write(
+            &script,
+            format!(
+                "trap '{on_term}' TERM\necho started > started\nwhile :; do sleep 0.05; done\n"
+            ),
+        )
+        .unwrap();
+        let sh = Path::new("/bin/sh").canonicalize().unwrap();
+        symlink(sh, dir.join("swayidle")).unwrap();
+        let child = Command::new(dir.join("swayidle"))
+            .arg(&script)
+            .current_dir(dir)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !dir.join("started").exists() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child
+    }
+
+    #[test]
+    fn a_swayidle_left_by_an_earlier_instance_is_stopped() {
+        let dir = test_dir("orphan");
+        let mut orphan = named_swayidle(&dir, "echo resumed > resumed; exit 0");
+        let pid_file = dir.join("swayidle.pid");
+        fs::write(&pid_file, format!("{}\n", orphan.id())).unwrap();
+        glib::MainContext::new().block_on(reap_orphaned_swayidle_from(&pid_file, || {}));
+        // Stopped with SIGTERM, so that it ran its resume commands.
+        assert_eq!(
+            fs::read_to_string(dir.join("resumed")).unwrap().trim(),
+            "resumed"
+        );
+        assert!(orphan.wait().is_ok());
+        assert!(!pid_file.exists());
+        // Nothing recorded, or a pid that is gone: nothing to do.
+        glib::MainContext::new().block_on(reap_orphaned_swayidle_from(&pid_file, || {}));
+        fs::write(&pid_file, format!("{}\n", orphan.id())).unwrap();
+        glib::MainContext::new().block_on(reap_orphaned_swayidle_from(&pid_file, || {}));
+        fs::write(&pid_file, "garbage\n").unwrap();
+        glib::MainContext::new().block_on(reap_orphaned_swayidle_from(&pid_file, || {}));
+        assert!(!pid_file.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_swayidle_left_by_an_earlier_instance_is_stopped() {
+        // One running and one that was still stopping when the daemon died.
+        let first = test_dir("orphans-1");
+        let second = test_dir("orphans-2");
+        let mut a = named_swayidle(&first, "echo resumed > resumed; exit 0");
+        let mut b = named_swayidle(&second, "sleep 0.5; echo resumed > resumed; exit 0");
+        let pid_file = first.join("swayidle.pid");
+        fs::write(&pid_file, format!("{}\n{}\n", a.id(), b.id())).unwrap();
+        let mut closes = 0;
+        glib::MainContext::new().block_on(reap_orphaned_swayidle_from(&pid_file, || closes += 1));
+        assert_eq!(closes, 1);
+        for dir in [&first, &second] {
+            assert!(dir.join("resumed").exists(), "{dir:?}");
+        }
+        assert!(a.wait().is_ok() && b.wait().is_ok());
+        assert!(!pid_file.exists());
+        fs::remove_dir_all(&first).unwrap();
+        fs::remove_dir_all(&second).unwrap();
+    }
+
+    #[test]
+    fn a_recorded_pid_that_is_not_swayidle_is_left_alone() {
+        let dir = test_dir("orphan-reused");
+        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid_file = dir.join("swayidle.pid");
+        fs::write(&pid_file, format!("{}\n", other.id())).unwrap();
+        glib::MainContext::new().block_on(reap_orphaned_swayidle_from(&pid_file, || {}));
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().unwrap();
+        other.wait().unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 

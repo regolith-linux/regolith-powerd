@@ -20,6 +20,7 @@ fn warn_reconcile_failed(e: zbus::Error) {
 
 const INHIBIT_IDLE: u32 = 1 << 3;
 const INHIBIT_SUSPEND: u32 = 1 << 2;
+const INHIBIT_LOGOUT: u32 = 1 << 0;
 const MAX_POLL_SECS: u32 = 30;
 const SESSION_MANAGER: &str = "org.gnome.SessionManager";
 const LOGIND: &str = "org.freedesktop.login1";
@@ -43,7 +44,8 @@ fn poll_interval(idle_delay_secs: u32) -> Duration {
 )]
 pub trait SessionManager {
     /// Aggregated inhibitor flags (`GsmManagerInhibitFlag`). This daemon acts
-    /// on the `SUSPEND` (`1 << 2`) and `IDLE` (`1 << 3`) bits.
+    /// on the `LOGOUT` (`1 << 0`), `SUSPEND` (`1 << 2`) and `IDLE` (`1 << 3`)
+    /// bits.
     #[dbus_proxy(property)]
     fn inhibited_actions(&self) -> zbus::Result<u32>;
 }
@@ -76,7 +78,9 @@ impl SessionInhibitors {
 }
 
 /// Mirror GNOME's aggregated inhibition state to logind. Swayidle consumes
-/// logind's idle lock through BlockInhibited without needing a restart.
+/// logind's idle lock through BlockInhibited without needing a restart; the
+/// idle context learns of every bit as well, so that the timers swayidle
+/// would drop silently are re-armed (see `Manager::sleep_timeout`).
 /// Never returns: connection failures are logged and retried.
 pub async fn run_inhibits(settings: Rc<crate::SessionSettings>, idle: crate::IdleState) {
     loop {
@@ -87,7 +91,13 @@ pub async fn run_inhibits(settings: Rc<crate::SessionSettings>, idle: crate::Idl
                 &session_bus,
                 &system_bus,
                 || poll_interval(settings.idle_delay()),
-                |actions| idle.update(|c| c.suspend_inhibited = actions & INHIBIT_SUSPEND != 0),
+                |actions| {
+                    idle.update(|c| {
+                        c.suspend_inhibited = actions & INHIBIT_SUSPEND != 0;
+                        c.logout_inhibited = actions & INHIBIT_LOGOUT != 0;
+                        c.idle_inhibited = actions & INHIBIT_IDLE != 0;
+                    })
+                },
             )
             .await
         }
