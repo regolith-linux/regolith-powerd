@@ -1175,7 +1175,6 @@ dependencies = [
  "glib",
  "gsettings-macro",
  "hmac",
- "libc",
  "num-bigint",
  "sha2",
  "swayipc",
