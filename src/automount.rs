@@ -16,23 +16,37 @@
 //! one per plugged-in volume and updates it in place, so it is the one
 //! identity that survives unlocking an encrypted volume (its name, uuid and
 //! device all change to the unlocked device's). A replug makes a new one.
+//!
+//! Once a volume plugged in while the daemon runs is mounted, by the daemon
+//! or within [`AUTORUN_WINDOW`] of being plugged in by anyone else, what is
+//! on it is acted on as Settings' Removable Media page says (see
+//! [`autorun`]), once per plug. While the screen is locked that waits for
+//! the unlock; the mount itself does not.
 
 use gio::prelude::*;
 use gio::{
-    AppInfo, AskPasswordFlags, MountMountFlags, MountOperation, MountOperationResult, PasswordSave,
-    Settings, SettingsSchemaSource, Volume, VolumeMonitor,
+    AppInfo, AskPasswordFlags, Mount, MountMountFlags, MountOperation, MountOperationResult,
+    MountUnmountFlags, PasswordSave, Settings, SettingsSchemaSource, Volume, VolumeMonitor,
 };
 use glib::g_log;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::autorun::{self, Action, Bar, Choice, Lists};
 use crate::prompter::{Bus, PromptAnswer, PromptError, PromptQueue, PromptRequest};
+use crate::screensaver;
 
 const MEDIA_SCHEMA: &str = "org.gnome.desktop.media-handling";
 const AUTOMOUNT_KEY: &str = "automount";
 const AUTOMOUNT_OPEN_KEY: &str = "automount-open";
+/// How soon after a volume is plugged in a mount made by someone else (the
+/// user, from a file manager) still counts as the plug's, for autorun.
+/// Mounts the daemon makes itself always count, however long their
+/// passphrase prompt took.
+const AUTORUN_WINDOW: Duration = Duration::from_secs(10);
 const REMEMBER_CHOICE: &str = "Remember passphrase";
 const WRONG_PASSPHRASE_WARNING: &str = "Wrong passphrase, try again";
 /// How long a prompt waits for its turn at the prompter, and then for the
@@ -59,6 +73,27 @@ struct State {
     /// Volumes we are mounting or have mounted but not opened yet: only
     /// these are opened with `automount-open`, once.
     ours: HashSet<Volume>,
+    /// Volumes plugged in while the daemon runs, and when, until their
+    /// first mount.
+    plugged: HashMap<Volume, Instant>,
+    /// Mounts waiting for the screen to be unlocked, and whether they are
+    /// ours.
+    waiting: Vec<(Mount, bool)>,
+    /// Mounts that got a folder window.
+    opened: HashSet<Mount>,
+    /// Ask bars on screen, by number.
+    bars: HashMap<u64, AskBar>,
+    next_bar: u64,
+}
+
+/// An ask bar on screen: for which mount and content type, and the
+/// applications its buttons offer.
+struct AskBar {
+    mount: Mount,
+    content_type: String,
+    apps: Vec<AppInfo>,
+    eject: bool,
+    bar: Bar,
 }
 
 #[derive(Clone)]
@@ -89,6 +124,15 @@ pub fn start() -> Option<Automount> {
     };
     this.connect();
     this.settle();
+    let locks = screensaver::lock_changes();
+    let unlocked = this.clone();
+    glib::spawn_future_local(async move {
+        while let Ok(locked) = locks.recv().await {
+            if !locked {
+                unlocked.on_unlocked();
+            }
+        }
+    });
     Some(this)
 }
 
@@ -158,6 +202,10 @@ impl Automount {
             {
                 return;
             }
+            state
+                .plugged
+                .entry(volume.clone())
+                .or_insert_with(Instant::now);
         }
         let removable = volume
             .drive()
@@ -180,20 +228,101 @@ impl Automount {
             state.user_unmounted.remove(volume);
             state.mounting.remove(volume);
             state.ours.remove(volume);
+            state.plugged.remove(volume);
         }
         // Unplugging closes the drive's passphrase prompt.
         self.prompts.cancel(volume);
     }
 
-    fn on_mount_added(&self, mount: &gio::Mount) {
+    fn on_mount_added(&self, mount: &Mount) {
         let Some(volume) = mount.volume() else {
             return;
         };
         // Taken, not just checked: a later mount of the same volume, by
-        // hand, does not open it again.
-        if !self.state.borrow_mut().ours.remove(&volume)
-            || !self.settings.boolean(AUTOMOUNT_OPEN_KEY)
-        {
+        // hand, is not acted on again.
+        let (ours, plugged) = {
+            let mut state = self.state.borrow_mut();
+            (state.ours.remove(&volume), state.plugged.remove(&volume))
+        };
+        let fresh = plugged.is_some_and(|since| since.elapsed() <= AUTORUN_WINDOW);
+        if !(ours || fresh) || in_hidden_dir(mount) {
+            return;
+        }
+        if screensaver::locked() {
+            self.state.borrow_mut().waiting.push((mount.clone(), ours));
+            return;
+        }
+        self.autorun(mount, ours);
+    }
+
+    fn on_unlocked(&self) {
+        let waiting = std::mem::take(&mut self.state.borrow_mut().waiting);
+        for (mount, ours) in waiting {
+            if self.mounted(&mount) {
+                self.autorun(&mount, ours);
+            }
+        }
+    }
+
+    fn mounted(&self, mount: &Mount) -> bool {
+        self.monitor.mounts().contains(mount)
+    }
+
+    /// Act on what is on a new mount; `ours` if the daemon mounted it.
+    fn autorun(&self, mount: &Mount, ours: bool) {
+        if self.settings.boolean(autorun::NEVER_KEY) {
+            return;
+        }
+        let this = self.clone();
+        let target = mount.clone();
+        mount.guess_content_type(
+            false,
+            None::<&gio::Cancellable>,
+            move |result| match result {
+                Ok(types) if this.mounted(&target) => this.autorun_types(&target, ours, &types),
+                Ok(_) => {}
+                Err(e) => g_log!(
+                    glib::LogLevel::Warning,
+                    "Cannot tell what is on {}: {e}",
+                    target.name()
+                ),
+            },
+        );
+    }
+
+    fn autorun_types(&self, mount: &Mount, ours: bool, types: &[glib::GString]) {
+        // Nothing recognised: automount-open decides, for our own mounts.
+        if types.is_empty() {
+            if ours && self.settings.boolean(AUTOMOUNT_OPEN_KEY) {
+                self.open_folder(mount);
+            }
+            return;
+        }
+        let lists = Lists::read(&self.settings);
+        let mut open_folder = false;
+        for content_type in types {
+            match lists.action(content_type) {
+                Action::Nothing => {}
+                Action::StartApp => match AppInfo::default_for_type(content_type, false) {
+                    Some(app) => autorun::launch(&app, &mount.root()),
+                    None => g_log!(
+                        glib::LogLevel::Warning,
+                        "No application to start for {content_type} on {}",
+                        mount.name()
+                    ),
+                },
+                Action::OpenFolder => open_folder = true,
+                Action::Ask => self.ask(mount, content_type),
+            }
+        }
+        if open_folder {
+            self.open_folder(mount);
+        }
+    }
+
+    /// Open `mount` in the default file manager, once per mount.
+    fn open_folder(&self, mount: &Mount) {
+        if !self.state.borrow_mut().opened.insert(mount.clone()) {
             return;
         }
         let uri = mount.root().uri();
@@ -209,7 +338,107 @@ impl Automount {
         );
     }
 
-    fn on_mount_removed(&self, mount: &gio::Mount) {
+    /// Ask what to do with `content_type` on `mount`.
+    fn ask(&self, mount: &Mount, content_type: &str) {
+        let apps = autorun::handlers(content_type);
+        let names: Vec<String> = apps.iter().map(|a| a.name().to_string()).collect();
+        let eject = mount.can_eject();
+        let args = autorun::prompt_args(
+            &autorun::message(content_type, &mount.name()),
+            &names,
+            eject,
+        );
+        let id = {
+            let mut state = self.state.borrow_mut();
+            state.next_bar += 1;
+            state.next_bar
+        };
+        let this = self.clone();
+        match autorun::show(Path::new(autorun::PROMPT), &args, move |choice| {
+            this.on_answer(id, choice)
+        }) {
+            Ok(bar) => {
+                self.state.borrow_mut().bars.insert(
+                    id,
+                    AskBar {
+                        mount: mount.clone(),
+                        content_type: content_type.to_string(),
+                        apps,
+                        eject,
+                        bar,
+                    },
+                );
+            }
+            Err(e) => g_log!(
+                glib::LogLevel::Warning,
+                "Cannot ask what to do with {}: {}: {e}",
+                mount.name(),
+                autorun::PROMPT
+            ),
+        }
+    }
+
+    fn on_answer(&self, id: u64, choice: Option<Choice>) {
+        // A bar withdrawn when its medium went away is not answered.
+        let Some(asked) = self.state.borrow_mut().bars.remove(&id) else {
+            return;
+        };
+        let Some(choice) = choice else {
+            return;
+        };
+        let content_type = asked.content_type.as_str();
+        if let Some(remember) = choice.remembers() {
+            let old = Lists::read(&self.settings);
+            let mut lists = old.clone();
+            lists.remember(content_type, remember);
+            lists.write(&self.settings, &old);
+        }
+        let root = asked.mount.root();
+        match choice {
+            Choice::Open(i) => {
+                if let Some(app) = asked.apps.get(i) {
+                    autorun::launch(app, &root);
+                }
+            }
+            Choice::AlwaysOpen(i) => {
+                if let Some(app) = asked.apps.get(i) {
+                    if let Err(e) = app.set_as_default_for_type(content_type) {
+                        g_log!(
+                            glib::LogLevel::Warning,
+                            "Cannot make {} the default for {content_type}: {e}",
+                            app.name()
+                        );
+                    }
+                    autorun::launch(app, &root);
+                }
+            }
+            Choice::OpenFolder | Choice::AlwaysOpenFolder => self.open_folder(&asked.mount),
+            Choice::DoNothing | Choice::AlwaysDoNothing => {}
+            Choice::Unmount => unmount(&asked.mount, asked.eject),
+        }
+    }
+
+    /// Forget a mount that went away, and take its bars off the screen.
+    fn forget_mount(&self, mount: &Mount) {
+        let bars: Vec<AskBar> = {
+            let mut state = self.state.borrow_mut();
+            state.waiting.retain(|(m, _)| m != mount);
+            state.opened.remove(mount);
+            let ids: Vec<u64> = state
+                .bars
+                .iter()
+                .filter(|(_, b)| &b.mount == mount)
+                .map(|(id, _)| *id)
+                .collect();
+            ids.iter().filter_map(|id| state.bars.remove(id)).collect()
+        };
+        for asked in bars {
+            asked.bar.close();
+        }
+    }
+
+    fn on_mount_removed(&self, mount: &Mount) {
+        self.forget_mount(mount);
         let Some(volume) = mount.volume() else {
             return;
         };
@@ -306,6 +535,43 @@ impl Automount {
                     this.prompts.cancel(&target);
                 }
             },
+        );
+    }
+}
+
+/// Whether `mount` is somewhere hidden, in a directory whose name starts
+/// with a dot; autorun leaves those alone.
+fn in_hidden_dir(mount: &Mount) -> bool {
+    mount
+        .root()
+        .path()
+        .is_some_and(|path| path.to_string_lossy().contains("/."))
+}
+
+/// Eject or unmount `mount`, as the ask bar offered.
+fn unmount(mount: &Mount, eject: bool) {
+    let name = mount.name();
+    let done = move |result: Result<(), glib::Error>| {
+        if let Err(e) = result {
+            if !e.matches(gio::IOErrorEnum::FailedHandled) {
+                g_log!(glib::LogLevel::Warning, "Cannot unmount {name}: {e}");
+            }
+        }
+    };
+    let operation = MountOperation::new();
+    if eject {
+        mount.eject_with_operation(
+            MountUnmountFlags::NONE,
+            Some(&operation),
+            None::<&gio::Cancellable>,
+            done,
+        );
+    } else {
+        mount.unmount_with_operation(
+            MountUnmountFlags::NONE,
+            Some(&operation),
+            None::<&gio::Cancellable>,
+            done,
         );
     }
 }
