@@ -11,6 +11,7 @@ use std::{
 };
 use swayipc;
 
+mod active_session;
 mod battery;
 mod end_session;
 mod idle_monitor;
@@ -27,12 +28,15 @@ mod prompter;
 mod secret_exchange;
 
 /// What decides the idle actions besides the settings: the power source
-/// (UPower's `OnBattery`) and whether a GNOME application inhibits suspend.
-/// gnome-settings-daemon re-arms its idle timers when either changes.
+/// (UPower's `OnBattery`), whether a GNOME application inhibits suspend, and
+/// whether the session is in the background on its seat (another session
+/// is active there, see [`active_session`]). gnome-settings-daemon re-arms
+/// its idle timers when any of them changes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IdleContext {
     pub on_battery: bool,
     pub suspend_inhibited: bool,
+    pub session_inactive: bool,
 }
 
 /// Shared idle context plus a way to ask the manager to re-arm the timers.
@@ -177,49 +181,39 @@ impl Manager {
         self.session_settings
             .connect_idle_delay_changed(move |_| request_reload(&send_reload_event));
 
-        let mut sway_idle_child: Option<Child> = None;
-        let mut current_args: Option<Vec<String>> = None;
+        // The session's own idle actions (dim aside), and the ones that act
+        // on the whole machine, which only run while the session is active
+        // on its seat. They are two swayidle processes, so that switching
+        // sessions leaves the first one, and the idle count of its lock and
+        // blank, alone.
+        let mut session_idle = Swayidle::new("swayidle", &["-w"]);
+        let mut machine_idle = Swayidle::new("swayidle", &[]);
         glib::spawn_future_local(async move {
             while let Ok(_) = recv_reload_event.recv().await {
-                // Restarting swayidle starts its idle count again, so keep
-                // the running one when nothing it runs has changed (for
-                // example a power-source change with the same action).
-                let running = sway_idle_child
-                    .as_mut()
-                    .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
-                if running && current_args.as_ref() == Some(&self.get_swayidle_args()) {
-                    continue;
-                }
-                if let Some(mut prev_child) = sway_idle_child.take() {
-                    stop_swayidle(&mut prev_child).await;
-                }
-                let swayidle_args = self.get_swayidle_args();
-                current_args = Some(swayidle_args.clone());
-                let child = Command::new("swayidle")
-                    .arg("-w")
-                    .args(swayidle_args)
-                    .spawn();
-                sway_idle_child = child.ok();
-                g_log!(glib::LogLevel::Info, "Swayidle Reloaded");
+                session_idle.apply(Some(self.get_swayidle_args())).await;
+                machine_idle.apply(self.get_machine_swayidle_args()).await;
             }
         });
 
         Ok(())
     }
 
-    fn get_swayidle_args(&self) -> Vec<String> {
-        let mut args = Vec::new();
-        let display_off = DISPLAY_OFF.to_owned();
-        let display_on = DISPLAY_ON.to_owned();
-
-        let lock_screen = Self::get_lock_cmd(LOCKER, LOCK_WAIT);
-
-        let times = idle_times(
+    fn idle_times(&self) -> IdleTimes {
+        idle_times(
             self.session_settings.idle_delay(),
             self.power_settings.idle_dim(),
-        );
+        )
+    }
 
-        if let Some(dim_timeout_sec) = times.dim {
+    /// The arguments of the swayidle for the idle actions that act on the
+    /// whole machine: the dim, which sets the backlight, and a sleep-inactive
+    /// action that suspends, hibernates or powers off. None while the session
+    /// is in the background on its seat, so that a session nobody uses
+    /// doesn't dim or suspend the machine under the one in use, or when there
+    /// is nothing to arm.
+    fn get_machine_swayidle_args(&self) -> Option<Vec<String>> {
+        let mut args = Vec::new();
+        if let Some(dim_timeout_sec) = self.idle_times().dim {
             let idle_brightness = self.power_settings.idle_brightness();
             let action = format!(
                 r#"
@@ -239,6 +233,23 @@ impl Manager {
             args.append(&mut swayidle_dim_timeout_args);
             args.append(&mut swayidle_dim_resume_args);
         }
+        if let Some(sleep) = self.sleep_timeout_now().filter(|s| s.machine) {
+            args.append(&mut sleep.args());
+        }
+        machine_idle_args(self.idle.get(), args)
+    }
+
+    /// The arguments of the session's swayidle: the blank, the lock, the
+    /// sleep-inactive actions that only act on the session (blank, log out),
+    /// and the lock before sleep and on logind's request.
+    fn get_swayidle_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        let display_off = DISPLAY_OFF.to_owned();
+        let display_on = DISPLAY_ON.to_owned();
+
+        let lock_screen = Self::get_lock_cmd(LOCKER, LOCK_WAIT);
+
+        let times = self.idle_times();
 
         let locks = lock_triggers(
             self.screensaver_settings.lock_enabled(),
@@ -267,20 +278,8 @@ impl Manager {
         // is set to
         args.append(&mut blank_while_locked_args());
 
-        if let Some(sleep) = Self::sleep_timeout(
-            self.idle.get(),
-            self.power_settings.sleep_inactive_ac_type(),
-            self.power_settings.sleep_inactive_ac_timeout(),
-            self.power_settings.sleep_inactive_battery_type(),
-            self.power_settings.sleep_inactive_battery_timeout(),
-        ) {
-            let mut swayidle_timeout_args = Self::get_timeout_cmd(sleep.timeout, sleep.action);
-            args.append(&mut swayidle_timeout_args);
-
-            if let Some(resume_action) = sleep.resume {
-                let mut swayidle_resume_args = Self::get_resume_cmd(resume_action);
-                args.append(&mut swayidle_resume_args);
-            }
+        if let Some(sleep) = self.sleep_timeout_now().filter(|s| !s.machine) {
+            args.append(&mut sleep.args());
         }
 
         let pause_audio = format!("playerctl -a pause");
@@ -299,6 +298,17 @@ impl Manager {
             args.append(&mut lock_screen_args);
         }
         args
+    }
+
+    /// The sleep-inactive timeout for the current settings and context.
+    fn sleep_timeout_now(&self) -> Option<SleepTimeout> {
+        Self::sleep_timeout(
+            self.idle.get(),
+            self.power_settings.sleep_inactive_ac_type(),
+            self.power_settings.sleep_inactive_ac_timeout(),
+            self.power_settings.sleep_inactive_battery_type(),
+            self.power_settings.sleep_inactive_battery_timeout(),
+        )
     }
 
     /// Whether to lock the screen before the system sleeps. Keeps locking
@@ -329,12 +339,13 @@ impl Manager {
         battery_type: SleepInactiveBatteryType,
         battery_timeout: i32,
     ) -> Option<SleepTimeout> {
-        let ((action, resume), timeout, sleeps) = if ctx.on_battery {
+        let ((action, resume), timeout, sleeps, machine) = if ctx.on_battery {
             use SleepInactiveBatteryType::*;
             (
                 Self::battery_sleep_cmds(battery_type),
                 battery_timeout,
                 matches!(battery_type, Suspend | Hibernate),
+                matches!(battery_type, Suspend | Hibernate | Shutdown),
             )
         } else {
             use SleepInactiveAcType::*;
@@ -342,6 +353,7 @@ impl Manager {
                 Self::ac_sleep_cmds(ac_type),
                 ac_timeout,
                 matches!(ac_type, Suspend | Hibernate),
+                matches!(ac_type, Suspend | Hibernate | Shutdown),
             )
         };
         if sleeps && ctx.suspend_inhibited {
@@ -351,6 +363,7 @@ impl Manager {
             timeout: u32::try_from(timeout).ok().filter(|t| *t > 0)?,
             action: action?,
             resume,
+            machine,
         })
     }
 
@@ -892,28 +905,99 @@ async fn stop_swayidle(child: &mut Child) {
 }
 
 /// A sleep-inactive timeout for swayidle: after `timeout` seconds idle run
-/// `action`, and `resume` when the user comes back.
+/// `action`, and `resume` when the user comes back. `machine` when the
+/// action acts on the whole machine (suspend, hibernate, power off) rather
+/// than on the session (blank, log out).
 #[derive(Debug, PartialEq)]
 struct SleepTimeout {
     timeout: u32,
     action: &'static str,
     resume: Option<&'static str>,
+    machine: bool,
+}
+
+impl SleepTimeout {
+    fn args(&self) -> Vec<String> {
+        let mut args = Manager::get_timeout_cmd(self.timeout, self.action);
+        if let Some(resume) = self.resume {
+            args.append(&mut Manager::get_resume_cmd(resume));
+        }
+        args
+    }
+}
+
+/// The machine-wide swayidle's arguments `args`, or None when it should not
+/// run: the session is in the background on its seat, or there is nothing
+/// to arm.
+fn machine_idle_args(ctx: IdleContext, args: Vec<String>) -> Option<Vec<String>> {
+    (!ctx.session_inactive && !args.is_empty()).then_some(args)
+}
+
+/// A swayidle started by [`Manager::run`], with the flags it always gets.
+struct Swayidle {
+    program: String,
+    flags: Vec<String>,
+    child: Option<Child>,
+    args: Option<Vec<String>>,
+}
+
+impl Swayidle {
+    fn new(program: &str, flags: &[&str]) -> Self {
+        Self {
+            program: program.to_owned(),
+            flags: flags.iter().map(|f| f.to_string()).collect(),
+            child: None,
+            args: None,
+        }
+    }
+
+    /// Run swayidle with `args`, or stop it for None.
+    ///
+    /// Restarting swayidle starts its idle count again, so the running one
+    /// is kept when its arguments stay the same (for example a power-source
+    /// change with the same action).
+    async fn apply(&mut self, args: Option<Vec<String>>) {
+        let running = self
+            .child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        if running && self.args == args {
+            return;
+        }
+        if let Some(mut prev_child) = self.child.take() {
+            stop_swayidle(&mut prev_child).await;
+        }
+        self.args = None;
+        let Some(args) = args else {
+            return;
+        };
+        self.child = Command::new(&self.program)
+            .args(&self.flags)
+            .args(&args)
+            .spawn()
+            .map_err(|e| println!("Cannot start {}: {e}", self.program))
+            .ok();
+        self.args = Some(args);
+        g_log!(glib::LogLevel::Info, "Swayidle Reloaded");
+    }
 }
 
 #[cfg(test)]
 mod idle_tests {
     use super::{
-        IdleContext, IdleState, Manager, SleepInactiveAcType as Ac,
+        machine_idle_args, IdleContext, IdleState, Manager, SleepInactiveAcType as Ac,
         SleepInactiveBatteryType as Battery, SleepTimeout, DISPLAY_OFF, DISPLAY_ON,
     };
 
     const ON_AC: IdleContext = IdleContext {
         on_battery: false,
         suspend_inhibited: false,
+        session_inactive: false,
     };
     const ON_BATTERY: IdleContext = IdleContext {
         on_battery: true,
         suspend_inhibited: false,
+        session_inactive: false,
     };
 
     #[test]
@@ -922,11 +1006,13 @@ mod idle_tests {
             timeout,
             action: "systemctl suspend",
             resume: None,
+            machine: true,
         };
         let blank = |timeout| SleepTimeout {
             timeout,
             action: DISPLAY_OFF,
             resume: Some(DISPLAY_ON),
+            machine: false,
         };
         assert_eq!(
             Manager::sleep_timeout(ON_AC, Ac::Suspend, 1200, Battery::Blank, 300),
@@ -962,6 +1048,7 @@ mod idle_tests {
         let inhibited = |on_battery| IdleContext {
             on_battery,
             suspend_inhibited: true,
+            session_inactive: false,
         };
         for ctx in [inhibited(false), inhibited(true)] {
             for (ac, battery) in [
@@ -976,6 +1063,7 @@ mod idle_tests {
             timeout: 60,
             action: DISPLAY_OFF,
             resume: Some(DISPLAY_ON),
+            machine: false,
         };
         assert_eq!(
             Manager::sleep_timeout(inhibited(false), Ac::Blank, 60, Battery::Suspend, 30),
@@ -985,11 +1073,77 @@ mod idle_tests {
             timeout: 30,
             action: "gnome-session-quit --no-prompt",
             resume: None,
+            machine: false,
         };
         assert_eq!(
             Manager::sleep_timeout(inhibited(true), Ac::Suspend, 60, Battery::Logout, 30),
             Some(logout)
         );
+    }
+
+    #[test]
+    fn only_suspend_hibernate_and_power_off_act_on_the_machine() {
+        // (AC type, its command, whether it acts on the whole machine)
+        let ac = [
+            (Ac::Suspend, "systemctl suspend", true),
+            (Ac::Hibernate, "systemctl hibernate", true),
+            (Ac::Shutdown, "poweroff", true),
+            (Ac::Blank, DISPLAY_OFF, false),
+            (Ac::Logout, "gnome-session-quit --no-prompt", false),
+        ];
+        for (kind, action, machine) in ac {
+            let sleep = Manager::sleep_timeout(ON_AC, kind, 60, Battery::Nothing, 0).unwrap();
+            assert_eq!(
+                (sleep.action, sleep.machine),
+                (action, machine),
+                "AC {action}"
+            );
+        }
+        let battery = [
+            (Battery::Suspend, "systemctl suspend", true),
+            (Battery::Hibernate, "systemctl hibernate", true),
+            (Battery::Shutdown, "poweroff", true),
+            (Battery::Blank, DISPLAY_OFF, false),
+            (Battery::Logout, "gnome-session-quit --no-prompt", false),
+        ];
+        for (kind, action, machine) in battery {
+            let sleep = Manager::sleep_timeout(ON_BATTERY, Ac::Nothing, 0, kind, 60).unwrap();
+            assert_eq!(
+                (sleep.action, sleep.machine),
+                (action, machine),
+                "battery {action}"
+            );
+        }
+    }
+
+    #[test]
+    fn sleep_timeout_args_carry_the_resume_command() {
+        let blank = Manager::sleep_timeout(ON_AC, Ac::Blank, 90, Battery::Nothing, 0).unwrap();
+        assert_eq!(
+            blank.args(),
+            ["timeout", "90", DISPLAY_OFF, "resume", DISPLAY_ON]
+        );
+        let suspend = Manager::sleep_timeout(ON_AC, Ac::Suspend, 90, Battery::Nothing, 0).unwrap();
+        assert_eq!(suspend.args(), ["timeout", "90", "systemctl suspend"]);
+    }
+
+    #[test]
+    fn machine_wide_idle_actions_only_run_in_the_active_session() {
+        let args = || {
+            vec![
+                "timeout".to_owned(),
+                "60".to_owned(),
+                "systemctl suspend".to_owned(),
+            ]
+        };
+        assert_eq!(machine_idle_args(ON_AC, args()), Some(args()));
+        let background = IdleContext {
+            session_inactive: true,
+            ..ON_AC
+        };
+        assert_eq!(machine_idle_args(background, args()), None);
+        // Nothing to arm: no swayidle at all.
+        assert_eq!(machine_idle_args(ON_AC, Vec::new()), None);
     }
 
     #[test]
@@ -1009,6 +1163,11 @@ mod idle_tests {
         idle.update(|c| c.on_battery = true);
         assert_eq!(recv.try_recv(), Ok(()));
         assert!(recv.try_recv().is_err());
+        // The session going to the background and back re-arms.
+        idle.update(|c| c.session_inactive = true);
+        assert_eq!(recv.try_recv(), Ok(()));
+        idle.update(|c| c.session_inactive = false);
+        assert_eq!(recv.try_recv(), Ok(()));
     }
 }
 
@@ -1203,7 +1362,12 @@ fn main() {
     glib::spawn_future_local(session::run_inhibits(session_settings, idle.clone()));
 
     // Follow the power source, as gnome-settings-daemon does through UPower.
-    glib::spawn_future_local(power_source::run(idle));
+    glib::spawn_future_local(power_source::run(idle.clone()));
+
+    // Follow whether the session is the active one on its seat, as
+    // gnome-settings-daemon does through logind: the idle actions that act
+    // on the whole machine only run from the active session.
+    glib::spawn_future_local(active_session::run(idle));
 
     // The confirmation that gnome-session asks the shell for before ending
     // the session, which gnome-flashback provides in the X11 session, and the
@@ -1229,7 +1393,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{stop_swayidle, Manager, LOCKER};
+    use super::{stop_swayidle, Manager, Swayidle, LOCKER};
     use std::{
         fs,
         os::unix::fs::{symlink, PermissionsExt},
@@ -1340,6 +1504,71 @@ mod tests {
         );
         // Reaped: no zombie is left behind.
         assert!(child.try_wait().unwrap().is_some());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The arguments of the swayidle stand-in started by [`Swayidle::apply`]
+    /// in `dir`, one run per line with its pid first, as it wrote them.
+    fn swayidle_runs(dir: &Path) -> Vec<String> {
+        fs::read_to_string(dir.join("runs"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn swayidle_restarts_only_when_its_arguments_change_and_stops_on_none() {
+        let dir = test_dir("apply");
+        let script = dir.join("swayidle");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$$ $*\" >> {}\ntrap 'exit 0' TERM\nwhile :; do sleep 0.05; done\n",
+                dir.join("runs").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let wait_runs = |n: usize| {
+            let start = Instant::now();
+            while swayidle_runs(&dir).len() < n {
+                assert!(start.elapsed() < Duration::from_secs(5), "{n} runs");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            swayidle_runs(&dir)
+        };
+        let args = |a: &[&str]| Some(a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        // Run through sh, as in fake_swayidle, rather than executing the
+        // file just written (ETXTBSY).
+        let mut idle = Swayidle::new("sh", &[script.to_str().unwrap(), "-w"]);
+        glib::MainContext::new().block_on(async {
+            idle.apply(args(&["timeout", "60", "a"])).await;
+            let runs = wait_runs(1);
+            assert!(runs[0].ends_with(" -w timeout 60 a"), "{runs:?}");
+            let first = runs[0].split(' ').next().unwrap().to_string();
+            // The same arguments keep the running one.
+            idle.apply(args(&["timeout", "60", "a"])).await;
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(swayidle_runs(&dir).len(), 1);
+            // Other arguments restart it.
+            idle.apply(args(&["timeout", "30", "b"])).await;
+            let runs = wait_runs(2);
+            assert!(runs[1].ends_with(" -w timeout 30 b"), "{runs:?}");
+            assert!(Command::new("kill")
+                .args(["-0", &first])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| !s.success()));
+            // None stops it, and a later start runs it again.
+            idle.apply(None).await;
+            assert!(idle.child.is_none());
+            idle.apply(None).await;
+            idle.apply(args(&["timeout", "30", "b"])).await;
+            let runs = wait_runs(3);
+            assert!(runs[2].ends_with(" -w timeout 30 b"), "{runs:?}");
+            idle.apply(None).await;
+        });
         fs::remove_dir_all(&dir).unwrap();
     }
 
