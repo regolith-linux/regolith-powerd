@@ -12,8 +12,20 @@
 //! - An object manager at `/org/gnome/Mutter/IdleMonitor` exports the monitor
 //!   at `/org/gnome/Mutter/IdleMonitor/Core`; gnome-desktop finds it through
 //!   the object manager.
-//! - Idle time is measured from the last keyboard or pointer input on the
-//!   seat, as sway reports it through `ext-idle-notify-v1`.
+//! - Idle time is measured from the last keyboard or pointer input on any
+//!   seat, as sway reports it through `ext-idle-notify-v1`. Every seat the
+//!   compositor has is watched, including seats added later; a seat that
+//!   appears is not input, and one that goes away leaves the others as they
+//!   were.
+//! - The compositor can go away, on a restart or a crash, and come back. The
+//!   bus name and every client's watches stay, and calls keep answering,
+//!   while the service connects again by the same `WAYLAND_DISPLAY` rules as
+//!   at startup. In the meantime the idle time keeps counting and idle
+//!   watches, old ones and ones added during the outage, fire as their
+//!   intervals pass: an inhibition held by the lost compositor ends with it,
+//!   and only gnome-session's still pauses them. Once a compositor answers
+//!   again, the idle period starts over at that moment and every idle watch
+//!   is armed again.
 //! - An idle watch fires once each time the idle time reaches its interval,
 //!   and again after the next input once the interval passes again. A
 //!   user-active watch fires on the next input and is gone.
@@ -33,7 +45,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
-use wayland_client::protocol::{wl_registry::WlRegistry, wl_seat::WlSeat};
+use wayland_client::protocol::{
+    wl_registry::{self, WlRegistry},
+    wl_seat::WlSeat,
+};
 use wayland_client::{
     delegate_noop,
     globals::{registry_queue_init, GlobalListContents},
@@ -70,6 +85,8 @@ const SWAY_TIMEOUT: Duration = Duration::from_millis(100);
 /// notification must go idle before that counts as the end of an inhibition
 /// rather than late event delivery.
 const SWAY_SLACK: Duration = Duration::from_millis(150);
+/// How long to wait between attempts to connect to the compositor again.
+const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -88,6 +105,30 @@ struct Watch {
 /// A watch to signal: its id and the bus name that owns it.
 type Fire = (u32, String);
 
+/// What the two notifications of one seat last reported.
+#[derive(Debug, Clone, Copy)]
+struct Seat {
+    /// When the notifications were set up. A new notification goes idle its
+    /// timeout after this without any input, so a later `idled` is not
+    /// explained by the seat appearing.
+    since: Instant,
+    /// The input-only notification reported input and has not gone idle
+    /// since. Its first `idled` follows no input: the seat just appeared.
+    input_active: bool,
+    /// The inhibitor-respecting notification is idle.
+    sway_idle: bool,
+}
+
+impl Seat {
+    fn new(since: Instant) -> Self {
+        Self {
+            since,
+            input_active: false,
+            sway_idle: false,
+        }
+    }
+}
+
 /// The idle bookkeeping, driven by explicit instants so it can be tested
 /// without a compositor or a clock.
 #[derive(Debug)]
@@ -95,15 +136,19 @@ struct Monitor {
     /// Start of the current idle period: the last input, or the end of the
     /// last inhibition if that came later.
     period_start: Instant,
-    /// The most recent input.
+    /// The most recent input, on any seat.
     last_input: Instant,
-    /// The input-only notification is idle.
-    input_idle: bool,
-    /// The inhibitor-respecting notification is idle: sway does not inhibit.
-    sway_idle: bool,
+    /// The compositor's seats, by registry name.
+    seats: HashMap<u32, Seat>,
+    /// The compositor is connected. While it is not, nothing it inhibited
+    /// holds any more.
+    connected: bool,
+    /// When sway's inhibition ended on a seat while another seat's
+    /// inhibitor-respecting notification was not idle yet.
+    sway_end: Option<Instant>,
     /// gnome-session inhibits idleness.
     gnome_inhibited: bool,
-    /// When gnome-session stopped inhibiting while the inhibitor-respecting
+    /// When gnome-session stopped inhibiting while an inhibitor-respecting
     /// notification was not idle. Whether sway still inhibits, or that
     /// notification only follows recent input, shows when it goes idle.
     gnome_end: Option<Instant>,
@@ -119,8 +164,9 @@ impl Monitor {
         Self {
             period_start: now,
             last_input: now,
-            input_idle: false,
-            sway_idle: false,
+            seats: HashMap::new(),
+            connected: true,
+            sway_end: None,
             gnome_inhibited: false,
             gnome_end: None,
             last_id: 0,
@@ -134,7 +180,13 @@ impl Monitor {
     }
 
     fn paused(&self) -> bool {
-        self.gnome_inhibited || !self.sway_idle
+        self.gnome_inhibited || !self.compositor_quiet()
+    }
+
+    /// The compositor holds no idle watch back: every seat's
+    /// inhibitor-respecting notification is idle, or the compositor is gone.
+    fn compositor_quiet(&self) -> bool {
+        !self.connected || self.seats.values().all(|seat| seat.sway_idle)
     }
 
     fn next_id(&mut self) -> u32 {
@@ -210,10 +262,12 @@ impl Monitor {
         self.rearm();
     }
 
-    /// Input on the seat: user-active watches fire and end, and idle watches
+    /// Input on a seat: user-active watches fire and end, and idle watches
     /// count from now.
-    fn input(&mut self, now: Instant) {
-        self.input_idle = false;
+    fn input(&mut self, seat: u32, now: Instant) {
+        if let Some(seat) = self.seats.get_mut(&seat) {
+            seat.input_active = true;
+        }
         self.last_input = now;
         self.activity(now);
     }
@@ -239,10 +293,50 @@ impl Monitor {
         }
     }
 
-    /// The input-only notification went idle: the last input was its timeout
-    /// ago.
-    fn input_idled(&mut self, now: Instant) {
-        self.input_idle = true;
+    /// The compositor has a seat, new or present since the connection: its
+    /// notifications have just been set up.
+    fn seat_added(&mut self, seat: u32, now: Instant) {
+        self.seats.insert(seat, Seat::new(now));
+    }
+
+    /// A seat went away. Whatever its notifications last reported no longer
+    /// holds idle watches back.
+    fn seat_removed(&mut self, seat: u32) {
+        if self.seats.remove(&seat).is_some() {
+            self.settle();
+        }
+    }
+
+    /// The compositor connection is gone. Whatever the compositor inhibited
+    /// ends with it: the idle time keeps counting from the same start, and
+    /// idle watches fire as they come due, whether they were added before or
+    /// during the outage, paused only while gnome-session inhibits. An end of
+    /// gnome-session's inhibition that waited on the compositor counts now.
+    fn compositor_lost(&mut self) {
+        self.connected = false;
+        self.seats.clear();
+        self.settle();
+    }
+
+    /// A compositor answers again after an outage. The idle period starts
+    /// over and every idle watch is armed again; the new seats'
+    /// notifications, possibly set up just before this, decide when the
+    /// watches can fire.
+    fn compositor_restored(&mut self, now: Instant) {
+        self.connected = true;
+        self.restart_period(now);
+    }
+
+    /// A seat's input-only notification went idle: the last input on it was
+    /// the notification's timeout ago. The first `idled` of a new seat
+    /// reports no input.
+    fn input_idled(&mut self, seat: u32, now: Instant) {
+        let Some(seat) = self.seats.get_mut(&seat) else {
+            return;
+        };
+        if !std::mem::replace(&mut seat.input_active, false) {
+            return;
+        }
         let last = now.checked_sub(INPUT_TIMEOUT).unwrap_or(now);
         if last > self.last_input {
             self.last_input = last;
@@ -252,26 +346,43 @@ impl Monitor {
         }
     }
 
-    /// The inhibitor-respecting notification resumed: input, or sway started
-    /// inhibiting. Either way idle watches wait.
-    fn sway_resumed(&mut self) {
-        self.sway_idle = false;
+    /// A seat's inhibitor-respecting notification resumed: input, or sway
+    /// started inhibiting. Either way idle watches wait.
+    fn sway_resumed(&mut self, seat: u32) {
+        if let Some(seat) = self.seats.get_mut(&seat) {
+            seat.sway_idle = false;
+        }
     }
 
-    /// The inhibitor-respecting notification went idle. If that is well
-    /// after the last input plus its timeout, sway's inhibition just ended.
-    /// Unless gnome-session still inhibits, the idle period starts over where
-    /// the later of the two inhibitions ended.
-    fn sway_idled(&mut self, now: Instant) {
-        self.sway_idle = true;
+    /// A seat's inhibitor-respecting notification went idle. If that is well
+    /// after the last input (or the seat's setup) plus its timeout, sway's
+    /// inhibition just ended.
+    fn sway_idled(&mut self, seat: u32, now: Instant) {
+        let Some(seat) = self.seats.get_mut(&seat) else {
+            return;
+        };
+        seat.sway_idle = true;
         let quiet_since = now.checked_sub(SWAY_TIMEOUT).unwrap_or(now);
-        let sway_end = (quiet_since > self.last_input + SWAY_SLACK).then_some(quiet_since);
+        if quiet_since > self.last_input.max(seat.since) + SWAY_SLACK {
+            self.sway_end = self.sway_end.max(Some(quiet_since));
+        }
+        self.settle();
+    }
+
+    /// Once the compositor holds nothing back, the idle period starts over
+    /// where the later of sway's and gnome-session's inhibitions ended,
+    /// unless gnome-session still inhibits.
+    fn settle(&mut self) {
+        if !self.compositor_quiet() {
+            return;
+        }
         let last_input = self.last_input;
-        let gnome_end = self.gnome_end.take().filter(|end| *end > last_input);
+        let ends = [self.sway_end.take(), self.gnome_end.take()];
         if self.gnome_inhibited {
             return;
         }
-        if let Some(end) = sway_end.into_iter().chain(gnome_end).max() {
+        let later = ends.into_iter().flatten().filter(|end| *end > last_input);
+        if let Some(end) = later.max() {
             self.restart_period(end);
         }
     }
@@ -283,7 +394,7 @@ impl Monitor {
         self.gnome_inhibited = inhibited;
         if inhibited {
             self.gnome_end = None;
-        } else if self.sway_idle {
+        } else if self.compositor_quiet() {
             self.restart_period(now);
         } else {
             // Sway may still inhibit; the period starts over only once it
@@ -435,7 +546,7 @@ impl IdleMonitor {
     async fn watch_fired(ctxt: &zbus::SignalContext<'_>, id: u32) -> zbus::Result<()>;
 }
 
-/// Which of the two idle notifications an event belongs to.
+/// Which of a seat's two idle notifications an event belongs to.
 #[derive(Debug, Clone, Copy)]
 enum Notification {
     /// Ignores inhibitors: idle exactly when there was no input.
@@ -444,72 +555,152 @@ enum Notification {
     Sway,
 }
 
+/// One seat's objects. The seat is bound at version 1, which has no
+/// request to release it.
+struct SeatObjects {
+    _seat: WlSeat,
+    input: ExtIdleNotificationV1,
+    sway: ExtIdleNotificationV1,
+}
+
 struct WaylandState {
     shared: Arc<Shared>,
+    notifier: ExtIdleNotifierV1,
+    /// Every seat the compositor has, by registry name.
+    seats: HashMap<u32, SeatObjects>,
+}
+
+impl WaylandState {
+    /// Bind a seat and set up both notifications on it.
+    fn add_seat(&mut self, registry: &WlRegistry, qh: &QueueHandle<Self>, name: u32) {
+        if self.seats.contains_key(&name) {
+            return;
+        }
+        let seat: WlSeat = registry.bind(name, 1, qh, ());
+        let timeout = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
+        let input = if self.notifier.version() >= 2 {
+            self.notifier.get_input_idle_notification(
+                timeout(INPUT_TIMEOUT),
+                &seat,
+                qh,
+                (name, Notification::Input),
+            )
+        } else {
+            // Version 1 (sway before 1.11) has no input-only notifications;
+            // see connect_wayland.
+            self.notifier.get_idle_notification(
+                timeout(INPUT_TIMEOUT),
+                &seat,
+                qh,
+                (name, Notification::Input),
+            )
+        };
+        let sway = self.notifier.get_idle_notification(
+            timeout(SWAY_TIMEOUT),
+            &seat,
+            qh,
+            (name, Notification::Sway),
+        );
+        self.shared
+            .update(|monitor| monitor.seat_added(name, Instant::now()));
+        self.seats.insert(
+            name,
+            SeatObjects {
+                _seat: seat,
+                input,
+                sway,
+            },
+        );
+        g_log!(glib::LogLevel::Debug, "Watching seat {name}");
+    }
+
+    fn remove_seat(&mut self, name: u32) {
+        let Some(objects) = self.seats.remove(&name) else {
+            return;
+        };
+        objects.input.destroy();
+        objects.sway.destroy();
+        self.shared.update(|monitor| monitor.seat_removed(name));
+        g_log!(glib::LogLevel::Debug, "Seat {name} is gone");
+    }
+}
+
+/// The connection is over, or was never fully set up: its seats no longer
+/// report anything.
+impl Drop for WaylandState {
+    fn drop(&mut self) {
+        let names: Vec<u32> = self.seats.keys().copied().collect();
+        self.shared.update(|monitor| {
+            for name in names {
+                monitor.seat_removed(name);
+            }
+        });
+    }
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for WaylandState {
     fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: <WlRegistry as Proxy>::Event,
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
         _: &GlobalListContents,
         _: &WaylandConnection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_registry::Event::Global {
+                name, interface, ..
+            } if interface == WlSeat::interface().name => state.add_seat(registry, qh, name),
+            wl_registry::Event::GlobalRemove { name } => state.remove_seat(name),
+            _ => {}
+        }
     }
 }
 
 delegate_noop!(WaylandState: ignore WlSeat);
 delegate_noop!(WaylandState: ExtIdleNotifierV1);
 
-impl Dispatch<ExtIdleNotificationV1, Notification> for WaylandState {
+impl Dispatch<ExtIdleNotificationV1, (u32, Notification)> for WaylandState {
     fn event(
         state: &mut Self,
         _: &ExtIdleNotificationV1,
         event: ext_idle_notification_v1::Event,
-        notification: &Notification,
+        &(seat, notification): &(u32, Notification),
         _: &WaylandConnection,
         _: &QueueHandle<Self>,
     ) {
         let now = Instant::now();
         state.shared.update(|monitor| match (notification, event) {
-            (Notification::Input, ext_idle_notification_v1::Event::Resumed) => monitor.input(now),
+            (Notification::Input, ext_idle_notification_v1::Event::Resumed) => {
+                monitor.input(seat, now)
+            }
             (Notification::Input, ext_idle_notification_v1::Event::Idled) => {
-                monitor.input_idled(now)
+                monitor.input_idled(seat, now)
             }
             (Notification::Sway, ext_idle_notification_v1::Event::Resumed) => {
-                monitor.sway_resumed()
+                monitor.sway_resumed(seat)
             }
-            (Notification::Sway, ext_idle_notification_v1::Event::Idled) => monitor.sway_idled(now),
+            (Notification::Sway, ext_idle_notification_v1::Event::Idled) => {
+                monitor.sway_idled(seat, now)
+            }
             _ => {}
         });
     }
 }
 
-/// Connect to the compositor and set up both notifications on its seat.
-/// The returned closure runs the event loop until the connection ends.
+/// Connect to the compositor and set up both notifications on each of its
+/// seats, now and as seats come and go. The returned closure runs the event
+/// loop until the connection ends.
 fn connect_wayland(shared: Arc<Shared>) -> Result<impl FnOnce(), String> {
     let connection = WaylandConnection::connect_to_env()
         .map_err(|e| format!("cannot connect to the Wayland compositor: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<WaylandState>(&connection)
         .map_err(|e| format!("cannot list the compositor's globals: {e}"))?;
     let qh = queue.handle();
-    let seat: WlSeat = globals
-        .bind(&qh, 1..=1, ())
-        .map_err(|e| format!("the compositor has no seat: {e}"))?;
     let notifier: ExtIdleNotifierV1 = globals
         .bind(&qh, 1..=2, ())
         .map_err(|e| format!("the compositor has no idle notifications: {e}"))?;
-    let timeout = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
-    let input = if notifier.version() >= 2 {
-        notifier.get_input_idle_notification(
-            timeout(INPUT_TIMEOUT),
-            &seat,
-            &qh,
-            Notification::Input,
-        )
-    } else {
+    if notifier.version() < 2 {
         // Version 1 (sway before 1.11) has no input-only notifications. While
         // sway inhibits idle, the notification reports no input, so idle time
         // keeps growing and user-active watches fire only at the first input
@@ -518,26 +709,49 @@ fn connect_wayland(shared: Arc<Shared>) -> Result<impl FnOnce(), String> {
             glib::LogLevel::Message,
             "The compositor's idle notifications follow its inhibitors; input during idle inhibition is not seen"
         );
-        notifier.get_idle_notification(timeout(INPUT_TIMEOUT), &seat, &qh, Notification::Input)
+    }
+    let mut state = WaylandState {
+        shared,
+        notifier,
+        seats: HashMap::new(),
     };
-    let sway =
-        notifier.get_idle_notification(timeout(SWAY_TIMEOUT), &seat, &qh, Notification::Sway);
-    let mut state = WaylandState { shared };
+    // Seats announced from now on come through the registry's events; one
+    // already listed here is not bound twice.
+    for global in globals.contents().clone_list() {
+        if global.interface == WlSeat::interface().name {
+            state.add_seat(globals.registry(), &qh, global.name);
+        }
+    }
     queue
         .roundtrip(&mut state)
         .map_err(|e| format!("the Wayland compositor stopped answering: {e}"))?;
     Ok(move || {
-        let _objects = (seat, notifier, input, sway);
+        let _globals = globals;
         loop {
             if let Err(e) = queue.blocking_dispatch(&mut state) {
-                g_log!(
-                    glib::LogLevel::Warning,
-                    "Lost the Wayland compositor, idle monitoring stops: {e}"
-                );
+                g_log!(glib::LogLevel::Warning, "Lost the Wayland compositor: {e}");
                 return;
             }
         }
     })
+}
+
+/// Connect to the compositor again once it is gone, by the same
+/// `WAYLAND_DISPLAY` rules as at startup, trying until one answers.
+fn reconnect_wayland(shared: &Arc<Shared>) -> impl FnOnce() {
+    let mut last_error = None;
+    loop {
+        thread::sleep(RECONNECT_DELAY);
+        match connect_wayland(shared.clone()) {
+            Ok(run) => return run,
+            // Each reason once, not every second of a long outage.
+            Err(e) if last_error.as_ref() != Some(&e) => {
+                g_log!(glib::LogLevel::Message, "Still no Wayland compositor: {e}");
+                last_error = Some(e);
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// Fire watches as they come due and signal them to their owners.
@@ -799,10 +1013,23 @@ fn serve(shared: Arc<Shared>, run_wayland: impl FnOnce()) -> zbus::Result<()> {
         RequestNameFlags::AllowReplacement | RequestNameFlags::DoNotQueue,
     ))?;
 
+    // The name and the watches outlive the compositor: an outage is followed
+    // on a timer until a compositor answers again.
     run_wayland();
-    // Without the compositor there is no idle time to report.
-    let _ = zbus::block_on(connection.release_name(NAME));
-    Ok(())
+    loop {
+        shared.update(Monitor::compositor_lost);
+        g_log!(
+            glib::LogLevel::Warning,
+            "The Wayland compositor is gone; keeping {NAME} and its watches, and connecting again"
+        );
+        let run_wayland = reconnect_wayland(&shared);
+        shared.update(|monitor| monitor.compositor_restored(Instant::now()));
+        g_log!(
+            glib::LogLevel::Message,
+            "The Wayland compositor is back; idle monitoring resumes with a new idle period"
+        );
+        run_wayland();
+    }
 }
 
 pub fn start() {
@@ -830,6 +1057,10 @@ mod tests {
 
     const A: &str = ":1.10";
     const B: &str = ":1.11";
+    /// Registry names of the seat the tests' input comes from, and of a
+    /// second one.
+    const S: u32 = 7;
+    const T: u32 = 9;
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
@@ -838,8 +1069,9 @@ mod tests {
     /// A monitor that has seen both notifications go idle after start-up.
     fn settled(t0: Instant) -> Monitor {
         let mut monitor = Monitor::new(t0);
-        monitor.input_idled(t0 + INPUT_TIMEOUT);
-        monitor.sway_idled(t0 + SWAY_TIMEOUT);
+        monitor.seat_added(S, t0);
+        monitor.input_idled(S, t0 + INPUT_TIMEOUT);
+        monitor.sway_idled(S, t0 + SWAY_TIMEOUT);
         monitor
     }
 
@@ -857,6 +1089,216 @@ mod tests {
         assert!(m.take_pending().is_empty());
     }
 
+    /// Set up the second seat at `at` and settle it like the first.
+    fn second_seat(m: &mut Monitor, at: Instant) {
+        m.seat_added(T, at);
+        m.input_idled(T, at + INPUT_TIMEOUT);
+        m.sway_idled(T, at + SWAY_TIMEOUT);
+    }
+
+    #[test]
+    fn a_seat_appearing_is_not_input() {
+        let t0 = Instant::now();
+        let mut m = settled(t0);
+        let id = m.add_idle(A, ms(1000));
+        let active = m.add_user_active(B);
+        m.fire_due(t0 + ms(1000));
+        assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
+        // Its new notifications go idle at once, without any input.
+        second_seat(&mut m, t0 + ms(5000));
+        assert_eq!(m.idle_time(t0 + ms(5100)), ms(5100));
+        assert_eq!(m.fire_due(t0 + ms(6000)), None);
+        assert!(m.take_pending().is_empty());
+        // Input on it counts like input on the first seat.
+        m.input(T, t0 + ms(7000));
+        assert_eq!(m.take_pending(), vec![(active, B.to_string())]);
+        assert_eq!(m.idle_time(t0 + ms(7000)), Duration::ZERO);
+    }
+
+    #[test]
+    fn sway_inhibition_ends_once_every_seat_is_quiet() {
+        let t0 = Instant::now();
+        let mut m = settled(t0);
+        second_seat(&mut m, t0);
+        let id = m.add_idle(A, ms(1000));
+        m.fire_due(t0 + ms(1000));
+        assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
+        // Sway inhibits from 2 s to 4 s; both seats report it.
+        m.sway_resumed(S);
+        m.sway_resumed(T);
+        m.sway_idled(S, t0 + ms(4000) + SWAY_TIMEOUT);
+        assert!(m.paused());
+        assert_eq!(m.idle_time(t0 + ms(4100)), ms(4100));
+        m.sway_idled(T, t0 + ms(4020) + SWAY_TIMEOUT);
+        assert_eq!(m.idle_time(t0 + ms(4120)), SWAY_TIMEOUT);
+        assert_eq!(m.fire_due(t0 + ms(4120)), Some(t0 + ms(5020)));
+        m.fire_due(t0 + ms(5020));
+        assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
+    }
+
+    #[test]
+    fn a_seat_going_away_holds_nothing_back() {
+        let t0 = Instant::now();
+        let mut m = settled(t0);
+        second_seat(&mut m, t0);
+        let id = m.add_idle(A, ms(1000));
+        // Input on the second seat, which goes away before its
+        // inhibitor-respecting notification is idle again.
+        m.input(T, t0 + ms(2000));
+        m.sway_resumed(T);
+        m.input_idled(T, t0 + ms(2000) + INPUT_TIMEOUT);
+        assert!(m.paused());
+        m.seat_removed(T);
+        assert!(!m.paused());
+        assert_eq!(m.idle_time(t0 + ms(2500)), ms(500));
+        m.fire_due(t0 + ms(3000));
+        assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
+        // Late events of the departed seat change nothing.
+        m.sway_resumed(T);
+        assert!(!m.paused());
+    }
+
+    #[test]
+    fn a_seat_set_up_during_an_inhibition_reports_its_end() {
+        let t0 = Instant::now();
+        let mut m = Monitor::new(t0);
+        m.seat_added(S, t0);
+        let id = m.add_idle(A, ms(1000));
+        // Sway inhibits from the start: the notifications stay quiet until
+        // it ends at 5 s.
+        assert_eq!(m.fire_due(t0 + ms(3000)), None);
+        m.input_idled(S, t0 + ms(5000) + INPUT_TIMEOUT);
+        m.sway_idled(S, t0 + ms(5000) + SWAY_TIMEOUT);
+        assert_eq!(m.idle_time(t0 + ms(5100)), SWAY_TIMEOUT);
+        m.fire_due(t0 + ms(6000));
+        assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
+    }
+
+    #[test]
+    fn reconnection_starts_the_idle_period_over_and_rearms_watches() {
+        let t0 = Instant::now();
+        let mut m = settled(t0);
+        let id = m.add_idle(A, ms(1000));
+        assert_eq!(m.fire_due(t0 + ms(1000)), None);
+        assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
+        // The outage: the watch stays, the idle time keeps counting, and a
+        // watch added meanwhile fires when it comes due.
+        m.compositor_lost();
+        let late = m.add_idle(B, ms(30000));
+        assert_eq!(m.fire_due(t0 + ms(20000)), Some(t0 + ms(30000)));
+        assert!(m.take_pending().is_empty());
+        assert_eq!(m.fire_due(t0 + ms(30000)), None);
+        assert_eq!(m.take_pending(), vec![(late, B.to_string())]);
+        assert_eq!(m.idle_time(t0 + ms(60000)), ms(60000));
+        // A compositor answers at 60 s. The period starts over, and the
+        // watches wait for the new seat's notifications.
+        m.seat_added(S, t0 + ms(60000));
+        m.compositor_restored(t0 + ms(60000));
+        assert!(m.paused());
+        assert_eq!(m.fire_due(t0 + ms(90000)), None);
+        assert!(m.take_pending().is_empty());
+        m.input_idled(S, t0 + ms(60000) + INPUT_TIMEOUT);
+        m.sway_idled(S, t0 + ms(60000) + SWAY_TIMEOUT);
+        assert_eq!(m.idle_time(t0 + ms(60100)), SWAY_TIMEOUT);
+        assert_eq!(m.fire_due(t0 + ms(60100)), Some(t0 + ms(61000)));
+        assert!(m.take_pending().is_empty());
+        assert_eq!(m.fire_due(t0 + ms(61000)), Some(t0 + ms(90000)));
+        assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
+        assert_eq!(m.fire_due(t0 + ms(90000)), None);
+        assert_eq!(m.take_pending(), vec![(late, B.to_string())]);
+        // User-active watches survive the outage too.
+        let active = m.add_user_active(B);
+        m.input(S, t0 + ms(92000));
+        assert_eq!(m.take_pending(), vec![(active, B.to_string())]);
+    }
+
+    #[test]
+    fn sway_inhibition_ends_with_the_lost_compositor() {
+        let t0 = Instant::now();
+        let mut m = settled(t0);
+        // Sway inhibits; ResetIdletime starts a period that stays paused.
+        m.sway_resumed(S);
+        m.reset(t0 + ms(2000));
+        let existing = m.add_idle(A, ms(10000));
+        assert_eq!(m.fire_due(t0 + ms(5000)), None);
+        // The compositor goes away still inhibiting: the idle time counts on
+        // from the reset, and both the existing watch and one added during
+        // the outage fire when their intervals pass.
+        m.compositor_lost();
+        let added = m.add_idle(B, ms(15000));
+        assert_eq!(m.idle_time(t0 + ms(5000)), ms(3000));
+        assert_eq!(m.fire_due(t0 + ms(5000)), Some(t0 + ms(12000)));
+        assert_eq!(m.fire_due(t0 + ms(12000)), Some(t0 + ms(17000)));
+        assert_eq!(m.take_pending(), vec![(existing, A.to_string())]);
+        assert_eq!(m.fire_due(t0 + ms(17000)), None);
+        assert_eq!(m.take_pending(), vec![(added, B.to_string())]);
+        // Each once per period, then both again after the reconnection.
+        assert_eq!(m.fire_due(t0 + ms(40000)), None);
+        assert!(m.take_pending().is_empty());
+        m.seat_added(S, t0 + ms(40000));
+        m.compositor_restored(t0 + ms(40000));
+        m.input_idled(S, t0 + ms(40000) + INPUT_TIMEOUT);
+        m.sway_idled(S, t0 + ms(40000) + SWAY_TIMEOUT);
+        m.fire_due(t0 + ms(55000));
+        assert_eq!(
+            m.take_pending(),
+            vec![(existing, A.to_string()), (added, B.to_string())]
+        );
+    }
+
+    #[test]
+    fn gnome_inhibition_still_pauses_during_an_outage() {
+        let t0 = Instant::now();
+        let mut m = settled(t0);
+        let id = m.add_idle(A, ms(1000));
+        m.set_gnome_inhibited(true, t0 + ms(500));
+        m.compositor_lost();
+        assert_eq!(m.fire_due(t0 + ms(5000)), None);
+        // Its end starts the period over at once: no compositor holds it.
+        m.set_gnome_inhibited(false, t0 + ms(6000));
+        assert_eq!(m.idle_time(t0 + ms(6000)), Duration::ZERO);
+        assert_eq!(m.fire_due(t0 + ms(6000)), Some(t0 + ms(7000)));
+        m.fire_due(t0 + ms(7000));
+        assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
+    }
+
+    #[test]
+    fn gnome_end_waiting_on_the_compositor_counts_at_the_loss() {
+        let t0 = Instant::now();
+        let mut m = settled(t0);
+        let id = m.add_idle(A, ms(1000));
+        m.set_gnome_inhibited(true, t0 + ms(200));
+        m.sway_resumed(S);
+        m.set_gnome_inhibited(false, t0 + ms(3000));
+        assert!(m.paused());
+        m.compositor_lost();
+        assert_eq!(m.idle_time(t0 + ms(3500)), ms(500));
+        assert_eq!(m.fire_due(t0 + ms(3500)), Some(t0 + ms(4000)));
+        m.fire_due(t0 + ms(4000));
+        assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
+    }
+
+    #[test]
+    fn notifications_while_connecting_again_are_kept() {
+        let t0 = Instant::now();
+        let mut m = settled(t0);
+        let id = m.add_idle(A, ms(1000));
+        m.compositor_lost();
+        m.fire_due(t0 + ms(1000));
+        assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
+        // The new seat's notifications go idle while the connection is
+        // being set up, before the reconnection is recorded.
+        m.seat_added(S, t0 + ms(30000));
+        m.input_idled(S, t0 + ms(30000) + INPUT_TIMEOUT);
+        m.sway_idled(S, t0 + ms(30000) + SWAY_TIMEOUT);
+        m.compositor_restored(t0 + ms(30150));
+        assert!(!m.paused());
+        assert_eq!(m.idle_time(t0 + ms(30150)), Duration::ZERO);
+        assert_eq!(m.fire_due(t0 + ms(30150)), Some(t0 + ms(31150)));
+        m.fire_due(t0 + ms(31150));
+        assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
+    }
+
     #[test]
     fn watch_added_late_fires_at_once() {
         let t0 = Instant::now();
@@ -871,17 +1313,17 @@ mod tests {
         let t0 = Instant::now();
         let mut m = settled(t0);
         let id = m.add_idle(A, ms(1000));
-        m.input(t0 + ms(600));
-        m.input_idled(t0 + ms(600) + INPUT_TIMEOUT);
-        m.sway_resumed();
-        m.sway_idled(t0 + ms(700));
+        m.input(S, t0 + ms(600));
+        m.input_idled(S, t0 + ms(600) + INPUT_TIMEOUT);
+        m.sway_resumed(S);
+        m.sway_idled(S, t0 + ms(700));
         assert_eq!(m.fire_due(t0 + ms(1000)), Some(t0 + ms(1600)));
         m.fire_due(t0 + ms(1600));
         assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
-        m.input(t0 + ms(3000));
-        m.input_idled(t0 + ms(3000) + INPUT_TIMEOUT);
-        m.sway_resumed();
-        m.sway_idled(t0 + ms(3100));
+        m.input(S, t0 + ms(3000));
+        m.input_idled(S, t0 + ms(3000) + INPUT_TIMEOUT);
+        m.sway_resumed(S);
+        m.sway_idled(S, t0 + ms(3100));
         m.fire_due(t0 + ms(4000));
         assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
     }
@@ -893,9 +1335,9 @@ mod tests {
         let id = m.add_user_active(B);
         m.fire_due(t0 + ms(1000));
         assert!(m.take_pending().is_empty());
-        m.input(t0 + ms(1500));
+        m.input(S, t0 + ms(1500));
         assert_eq!(m.take_pending(), vec![(id, B.to_string())]);
-        m.input(t0 + ms(2000));
+        m.input(S, t0 + ms(2000));
         assert!(m.take_pending().is_empty());
         assert!(m.watches.is_empty());
     }
@@ -924,7 +1366,7 @@ mod tests {
         m.remove(4242);
         m.remove_owner(A);
         m.fire_due(t0 + ms(1000));
-        m.input(t0 + ms(1100));
+        m.input(S, t0 + ms(1100));
         assert_eq!(m.take_pending(), vec![(b, B.to_string())]);
         assert!(!m.watches.contains_key(&c));
     }
@@ -939,11 +1381,11 @@ mod tests {
         assert_eq!(m.fire_due(t0 + ms(3000)), None);
         assert!(m.take_pending().is_empty());
         assert_eq!(m.idle_time(t0 + ms(3000)), ms(3000));
-        m.input(t0 + ms(3100));
+        m.input(S, t0 + ms(3100));
         assert_eq!(m.take_pending(), vec![(active, A.to_string())]);
-        m.input_idled(t0 + ms(3100) + INPUT_TIMEOUT);
-        m.sway_resumed();
-        m.sway_idled(t0 + ms(3200));
+        m.input_idled(S, t0 + ms(3100) + INPUT_TIMEOUT);
+        m.sway_resumed(S);
+        m.sway_idled(S, t0 + ms(3200));
         m.set_gnome_inhibited(false, t0 + ms(4000));
         assert_eq!(m.idle_time(t0 + ms(4000)), Duration::ZERO);
         assert_eq!(m.fire_due(t0 + ms(4500)), Some(t0 + ms(5000)));
@@ -958,12 +1400,12 @@ mod tests {
         let id = m.add_idle(A, ms(1000));
         // An inhibitor appears while idle: the notification resumes without
         // input. Idle time keeps counting.
-        m.sway_resumed();
+        m.sway_resumed(S);
         assert_eq!(m.fire_due(t0 + ms(3000)), None);
         assert!(m.take_pending().is_empty());
         assert_eq!(m.idle_time(t0 + ms(3000)), ms(3000));
         // Released at 3 s; the notification idles its timeout later.
-        m.sway_idled(t0 + ms(3000) + SWAY_TIMEOUT);
+        m.sway_idled(S, t0 + ms(3000) + SWAY_TIMEOUT);
         assert_eq!(m.idle_time(t0 + ms(3000) + SWAY_TIMEOUT), SWAY_TIMEOUT);
         assert_eq!(m.fire_due(t0 + ms(3200)), Some(t0 + ms(4000)));
         m.fire_due(t0 + ms(4000));
@@ -977,10 +1419,10 @@ mod tests {
             let mut m = settled(t0);
             let id = m.add_idle(A, ms(1000));
             m.set_gnome_inhibited(true, t0 + ms(200));
-            m.sway_resumed();
+            m.sway_resumed(S);
             // The first source ends: still paused, the clock keeps counting.
             if sway_first {
-                m.sway_idled(t0 + ms(2000) + SWAY_TIMEOUT);
+                m.sway_idled(S, t0 + ms(2000) + SWAY_TIMEOUT);
             } else {
                 m.set_gnome_inhibited(false, t0 + ms(2000));
             }
@@ -991,7 +1433,7 @@ mod tests {
             if sway_first {
                 m.set_gnome_inhibited(false, t0 + ms(4000));
             } else {
-                m.sway_idled(t0 + ms(4000) + SWAY_TIMEOUT);
+                m.sway_idled(S, t0 + ms(4000) + SWAY_TIMEOUT);
             }
             assert_eq!(m.idle_time(t0 + ms(4000) + SWAY_TIMEOUT), SWAY_TIMEOUT);
             assert_eq!(m.fire_due(t0 + ms(4500)), Some(t0 + ms(5000)));
@@ -1005,12 +1447,12 @@ mod tests {
         let t0 = Instant::now();
         let mut m = settled(t0);
         m.set_gnome_inhibited(true, t0 + ms(200));
-        m.input(t0 + ms(1000));
-        m.sway_resumed();
-        m.input_idled(t0 + ms(1000) + INPUT_TIMEOUT);
+        m.input(S, t0 + ms(1000));
+        m.sway_resumed(S);
+        m.input_idled(S, t0 + ms(1000) + INPUT_TIMEOUT);
         // Cleared before the inhibitor-respecting notification idles again.
         m.set_gnome_inhibited(false, t0 + ms(1050));
-        m.sway_idled(t0 + ms(1000) + SWAY_TIMEOUT);
+        m.sway_idled(S, t0 + ms(1000) + SWAY_TIMEOUT);
         assert_eq!(m.idle_time(t0 + ms(1100)), ms(50));
     }
 
@@ -1054,11 +1496,11 @@ mod tests {
         let t0 = Instant::now();
         let mut m = settled(t0);
         let id = m.add_idle(A, ms(1000));
-        m.input(t0 + ms(2000));
-        m.sway_resumed();
-        m.input_idled(t0 + ms(2000) + INPUT_TIMEOUT);
+        m.input(S, t0 + ms(2000));
+        m.sway_resumed(S);
+        m.input_idled(S, t0 + ms(2000) + INPUT_TIMEOUT);
         // Delivered a little late, but within the slack.
-        m.sway_idled(t0 + ms(2000) + SWAY_TIMEOUT + ms(50));
+        m.sway_idled(S, t0 + ms(2000) + SWAY_TIMEOUT + ms(50));
         m.fire_due(t0 + ms(3000));
         assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
     }
