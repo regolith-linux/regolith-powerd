@@ -47,8 +47,17 @@ Daemon for using swayidle
    | sed -E 's|^(/usr/lib/python3[^/]*/site-packages/[^/]+)/.*|\1|; s|^(/usr/share/man/.*)$|\1*|' \
    | sort -u | sed -E 's|^(/etc/.*)$|%config(noreplace) \1|') > regolith-powerd.files
 
+%pre -n regolith-powerd
+if [ $1 -gt 1 ]; then cat /usr/lib/systemd/user-preset/80-regolith-powerd.preset > %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old 2>/dev/null || :; fi
+
 %post -n regolith-powerd
 %systemd_user_post regolith-init-powerd.service
+if [ $1 -gt 1 ] && [ -f %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old ]; then
+    for u in regolith-init-powerd.service; do
+        grep -qx "enable $u" %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old || systemctl --no-reload preset --global "$u" || :
+    done
+fi
+rm -f %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old
 
 %preun -n regolith-powerd
 %systemd_user_preun regolith-init-powerd.service
@@ -56,5 +65,5 @@ Daemon for using swayidle
 %files -f regolith-powerd.files
 
 %changelog
-* Fri Nov 20 2026 Joseph Moon <joemoonmeta@meta.com> - 0.10.0-1
+* Sat Dec 05 2026 Joseph Moon <joemoonmeta@meta.com> - 0.10.0-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
