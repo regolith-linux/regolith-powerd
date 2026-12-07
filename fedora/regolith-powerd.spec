@@ -27,8 +27,11 @@ Requires:       trawldb
 Requires:       systemd
 Requires:       playerctl
 Requires:       gsettings-desktop-schemas
+Requires:       gnome-settings-daemon
+Requires:       trawlcat
 Recommends:     gvfs
 Recommends:     gcr
+Recommends:     gtklock
 
 %description
 Daemon for using swayidle
