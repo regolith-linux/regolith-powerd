@@ -26,7 +26,7 @@ build:
 
 .PHONY: check
 check:
-	@echo 'no upstream tests'
+	cargo test --release --locked --offline
 
 .PHONY: install-regolith-powerd
 install-regolith-powerd:
