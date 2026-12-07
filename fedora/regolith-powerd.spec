@@ -20,15 +20,18 @@ BuildRequires:  dbus-daemon
 
 Requires:       swayidle
 Requires:       (sway or sway-regolith)
-Requires:       light
+Requires:       brightnessctl
 Requires:       bc
 Requires:       gnome-session
 Requires:       trawldb
 Requires:       systemd
 Requires:       playerctl
 Requires:       gsettings-desktop-schemas
+Requires:       gnome-settings-daemon
+Requires:       trawlcat
 Recommends:     gvfs
 Recommends:     gcr
+Recommends:     gtklock
 
 %description
 Daemon for using swayidle
@@ -62,8 +65,11 @@ rm -f %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old
 %preun -n regolith-powerd
 %systemd_user_preun regolith-init-powerd.service
 
+%postun -n regolith-powerd
+%systemd_user_postun_with_restart regolith-init-powerd.service
+
 %files -f regolith-powerd.files
 
 %changelog
-* Sat Dec 05 2026 Joseph Moon <joemoonmeta@meta.com> - 0.10.0-1
+* Sun Dec 06 2026 Joseph Moon <joemoonmeta@meta.com> - 0.10.0-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
