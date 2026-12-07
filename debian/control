@@ -20,7 +20,7 @@ Depends:
  libglib2.0-0,
  swayidle,
  sway | sway-regolith,
- light,
+ light | brightnessctl,
  bc,
  gnome-session-bin,
  powermgmt-base,
