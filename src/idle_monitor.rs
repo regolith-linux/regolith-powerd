@@ -26,14 +26,27 @@
 //!   when the last of them ends, the idle period starts over at that moment,
 //!   as in mutter, where Wayland inhibitors reach the idle monitor through
 //!   gnome-session.
+//! - Version 1 of `ext-idle-notify-v1` (sway 1.8 to 1.10) has no input-only
+//!   notification: its only kind follows inhibitors, and an inhibitor
+//!   appearing sends the same `resumed` as input. Input is told apart by the
+//!   `idled` that follows it at once, so an inhibitor appearing fires no
+//!   user-active watch and the idle time keeps counting through the
+//!   inhibition, as on version 2. Input while sway inhibits is not reported
+//!   at all on version 1: user-active watches fire at the first input after
+//!   the inhibition.
 //! - `ResetIdletime` acts like input arriving.
 
 use glib::g_log;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
-use wayland_client::protocol::{wl_registry::WlRegistry, wl_seat::WlSeat};
+use wayland_client::protocol::{
+    wl_callback::{self, WlCallback},
+    wl_display::WlDisplay,
+    wl_registry::WlRegistry,
+    wl_seat::WlSeat,
+};
 use wayland_client::{
     delegate_noop,
     globals::{registry_queue_init, GlobalListContents},
@@ -438,14 +451,64 @@ impl IdleMonitor {
 /// Which of the two idle notifications an event belongs to.
 #[derive(Debug, Clone, Copy)]
 enum Notification {
-    /// Ignores inhibitors: idle exactly when there was no input.
+    /// Ignores inhibitors: idle exactly when there was no input. On version 1
+    /// it follows inhibitors too; see [`Version1Input`].
     Input,
     /// Respects sway's idle inhibitors.
     Sway,
 }
 
+/// A `resumed` of the version 1 input notification, waiting for its sync
+/// round trip.
+#[derive(Debug)]
+struct Resumed {
+    at: Instant,
+    /// The `idled` that marks input arrived before the round trip did.
+    idled: bool,
+}
+
+/// Tells input from inhibitors on the version 1 input notification.
+///
+/// With no timeout, input makes the compositor send `resumed` and `idled`
+/// together, while an inhibitor appearing sends `resumed` alone and one
+/// ending sends `idled` alone. Every `resumed` asks for a sync round trip:
+/// the compositor queues the `idled` of an input before it answers, so when
+/// the answer comes it is known whether that `resumed` was input.
+#[derive(Debug, Default)]
+struct Version1Input {
+    /// Oldest first, in the order the round trips come back.
+    waiting: VecDeque<Resumed>,
+}
+
+impl Version1Input {
+    /// A `resumed` at `at`; its round trip has just been asked for.
+    fn resumed(&mut self, at: Instant) {
+        self.waiting.push_back(Resumed { at, idled: false });
+    }
+
+    /// An `idled`. One that follows no `resumed` is an inhibition ending (or
+    /// the first event after start-up): the inhibitor-respecting notification
+    /// reports the end of the inhibition, as on version 2, so it is ignored.
+    fn idled(&mut self) {
+        if let Some(last) = self.waiting.back_mut() {
+            last.idled = true;
+        }
+    }
+
+    /// The oldest round trip came back: when the input was, if that
+    /// `resumed` was input.
+    fn synced(&mut self) -> Option<Instant> {
+        self.waiting
+            .pop_front()
+            .and_then(|resumed| resumed.idled.then_some(resumed.at))
+    }
+}
+
 struct WaylandState {
     shared: Arc<Shared>,
+    display: WlDisplay,
+    /// Only on version 1, whose input notification follows inhibitors.
+    version1: Option<Version1Input>,
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for WaylandState {
@@ -470,9 +533,20 @@ impl Dispatch<ExtIdleNotificationV1, Notification> for WaylandState {
         event: ext_idle_notification_v1::Event,
         notification: &Notification,
         _: &WaylandConnection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         let now = Instant::now();
+        if let (Notification::Input, Some(version1)) = (notification, &mut state.version1) {
+            match event {
+                ext_idle_notification_v1::Event::Resumed => {
+                    version1.resumed(now);
+                    state.display.sync(qh, ());
+                }
+                ext_idle_notification_v1::Event::Idled => version1.idled(),
+                _ => {}
+            }
+            return;
+        }
         state.shared.update(|monitor| match (notification, event) {
             (Notification::Input, ext_idle_notification_v1::Event::Resumed) => monitor.input(now),
             (Notification::Input, ext_idle_notification_v1::Event::Idled) => {
@@ -484,6 +558,25 @@ impl Dispatch<ExtIdleNotificationV1, Notification> for WaylandState {
             (Notification::Sway, ext_idle_notification_v1::Event::Idled) => monitor.sway_idled(now),
             _ => {}
         });
+    }
+}
+
+/// The sync round trip of a version 1 `resumed` came back.
+impl Dispatch<WlCallback, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &WaylandConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        let wl_callback::Event::Done { .. } = event else {
+            return;
+        };
+        if let Some(at) = state.version1.as_mut().and_then(Version1Input::synced) {
+            state.shared.update(|monitor| monitor.input(at));
+        }
     }
 }
 
@@ -510,19 +603,24 @@ fn connect_wayland(shared: Arc<Shared>) -> Result<impl FnOnce(), String> {
             Notification::Input,
         )
     } else {
-        // Version 1 (sway before 1.11) has no input-only notifications. While
-        // sway inhibits idle, the notification reports no input, so idle time
-        // keeps growing and user-active watches fire only at the first input
-        // after the inhibition; idle watches still pause and start over.
+        // Version 1 (sway before 1.11) has no input-only notifications. The
+        // plain one follows inhibitors: an inhibitor appearing is told apart
+        // from input (see Version1Input), so idle time keeps counting through
+        // an inhibition, but input while sway inhibits is not reported, and
+        // user-active watches fire only at the first input after it.
         g_log!(
             glib::LogLevel::Message,
-            "The compositor's idle notifications follow its inhibitors; input during idle inhibition is not seen"
+            "The compositor's idle notifications follow its inhibitors: idle time keeps counting through an idle inhibition, and input during it is not seen"
         );
         notifier.get_idle_notification(timeout(INPUT_TIMEOUT), &seat, &qh, Notification::Input)
     };
     let sway =
         notifier.get_idle_notification(timeout(SWAY_TIMEOUT), &seat, &qh, Notification::Sway);
-    let mut state = WaylandState { shared };
+    let mut state = WaylandState {
+        shared,
+        display: connection.display(),
+        version1: (notifier.version() < 2).then(Version1Input::default),
+    };
     queue
         .roundtrip(&mut state)
         .map_err(|e| format!("the Wayland compositor stopped answering: {e}"))?;
@@ -1061,5 +1159,74 @@ mod tests {
         m.sway_idled(t0 + ms(2000) + SWAY_TIMEOUT + ms(50));
         m.fire_due(t0 + ms(3000));
         assert_eq!(m.take_pending(), vec![(id, A.to_string())]);
+    }
+
+    #[test]
+    fn version1_input_burst_is_input() {
+        let t0 = Instant::now();
+        let mut v1 = Version1Input::default();
+        v1.resumed(t0);
+        v1.idled();
+        assert_eq!(v1.synced(), Some(t0));
+        assert!(v1.waiting.is_empty());
+    }
+
+    #[test]
+    fn version1_inhibitor_appearing_is_not_input() {
+        let t0 = Instant::now();
+        let mut v1 = Version1Input::default();
+        v1.resumed(t0);
+        assert_eq!(v1.synced(), None);
+        assert!(v1.waiting.is_empty());
+    }
+
+    #[test]
+    fn version1_inhibition_ending_is_not_input() {
+        let mut v1 = Version1Input::default();
+        v1.idled();
+        assert!(v1.waiting.is_empty());
+        // A stray round trip answer changes nothing either.
+        assert_eq!(v1.synced(), None);
+    }
+
+    #[test]
+    fn version1_events_settle_in_order() {
+        let t0 = Instant::now();
+        let mut v1 = Version1Input::default();
+        // Two inputs, then an inhibitor, before any round trip comes back.
+        v1.resumed(t0);
+        v1.idled();
+        v1.resumed(t0 + ms(5));
+        v1.idled();
+        v1.resumed(t0 + ms(10));
+        assert_eq!(v1.synced(), Some(t0));
+        assert_eq!(v1.synced(), Some(t0 + ms(5)));
+        assert_eq!(v1.synced(), None);
+        assert!(v1.waiting.is_empty());
+    }
+
+    /// What the monitor sees on version 1 when an inhibitor comes and goes
+    /// without input: the input notification's lone `resumed` and `idled` do
+    /// not reach it, only the inhibitor-respecting notification does.
+    #[test]
+    fn version1_inhibitor_keeps_the_clock_and_active_watches() {
+        let t0 = Instant::now();
+        let mut m = settled(t0);
+        let idle = m.add_idle(A, ms(1000));
+        let active = m.add_user_active(B);
+        m.fire_due(t0 + ms(1000));
+        assert_eq!(m.take_pending(), vec![(idle, A.to_string())]);
+        m.sway_resumed();
+        assert_eq!(m.fire_due(t0 + ms(4000)), None);
+        assert!(m.take_pending().is_empty());
+        assert_eq!(m.idle_time(t0 + ms(4000)), ms(4000));
+        // Released at 4 s: the period starts over and the idle watch is armed
+        // again, but the user-active watch waits for real input.
+        m.sway_idled(t0 + ms(4000) + SWAY_TIMEOUT);
+        assert_eq!(m.idle_time(t0 + ms(4000) + SWAY_TIMEOUT), SWAY_TIMEOUT);
+        m.fire_due(t0 + ms(5000));
+        assert_eq!(m.take_pending(), vec![(idle, A.to_string())]);
+        m.input(t0 + ms(6000));
+        assert_eq!(m.take_pending(), vec![(active, B.to_string())]);
     }
 }
