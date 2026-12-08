@@ -56,17 +56,22 @@ make -f fedora/Makefile check
 %pre -n regolith-powerd
 if [ $1 -gt 1 ]; then cat /usr/lib/systemd/user-preset/80-regolith-powerd.preset > %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old 2>/dev/null || :; fi
 
-%post -n regolith-powerd
-%systemd_user_post regolith-init-powerd.service
-if [ $1 -gt 1 ] && [ -f %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old ]; then
-    for u in regolith-init-powerd.service; do
-        grep -qx "enable $u" %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old || systemctl --no-reload preset --global "$u" || :
-    done
-fi
-rm -f %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old
-
 %preun -n regolith-powerd
 %systemd_user_preun regolith-init-powerd.service
+
+%triggerin -n regolith-powerd -- regolith-session-sway
+if [ $2 -eq 1 ]; then
+    if [ $1 -eq 1 ]; then
+        systemctl --no-reload preset --global regolith-init-powerd.service || :
+    elif [ -f %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old ]; then
+        for u in regolith-init-powerd.service; do
+            grep -qx "enable $u" %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old || systemctl --no-reload preset --global "$u" || :
+        done
+    fi
+fi
+
+%posttrans -n regolith-powerd
+rm -f %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old
 
 %postun -n regolith-powerd
 %systemd_user_postun_with_restart regolith-init-powerd.service
@@ -74,5 +79,5 @@ rm -f %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old
 %files -f regolith-powerd.files
 
 %changelog
-* Mon Dec 07 2026 Joseph Moon <joemoonmeta@meta.com> - 0.10.0-1
+* Tue Dec 08 2026 Joseph Moon <joemoonmeta@meta.com> - 0.10.0-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
