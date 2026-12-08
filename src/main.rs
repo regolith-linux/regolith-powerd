@@ -337,10 +337,11 @@ impl Manager {
             let idle_brightness = self.power_settings.idle_brightness();
             let action = format!(
                 r#"
-                export curr_brightness=$(light)
+                {BACKLIGHT_FN}
+                export curr_brightness=$(backlight)
                 echo $curr_brightness | tee {DIM_SAVED_BRIGHTNESS}
                 if [ 1 -eq "$(echo "${{curr_brightness}} > {idle_brightness}" | bc)" ]; then
-                    light -S {idle_brightness}
+                    backlight -S {idle_brightness}
                 fi"#,
             );
 
@@ -651,10 +652,24 @@ const DIM_SAVED_BRIGHTNESS: &str = "$XDG_RUNTIME_DIR/screen_brightness_old.var";
 /// with no dim since the last restore (or a dim left out), there is none.
 fn restore_dim_cmd() -> String {
     format!(
-        "if [ -e {DIM_SAVED_BRIGHTNESS} ]; then \
-         light -S $(cat {DIM_SAVED_BRIGHTNESS}); rm -f {DIM_SAVED_BRIGHTNESS}; fi"
+        "{BACKLIGHT_FN}; if [ -e {DIM_SAVED_BRIGHTNESS} ]; then \
+         backlight -S $(cat {DIM_SAVED_BRIGHTNESS}); rm -f {DIM_SAVED_BRIGHTNESS}; fi"
     )
 }
+
+/// Shell function `backlight`, with the command line of `light`: without
+/// arguments it prints the screen brightness in percent, `-S <percent>` sets
+/// it. It uses brightnessctl when that is installed, since brightnessctl can
+/// set the brightness through logind, without a setuid binary; light, as
+/// before, otherwise, and also when brightnessctl can't set it (a build
+/// without logind support, for a user without write access to the backlight).
+/// light reports and saves fractions ("70.00"), which brightnessctl doesn't
+/// take, so they are cut off.
+const BACKLIGHT_FN: &str = "backlight() { \
+     if command -v brightnessctl >/dev/null 2>&1; then \
+     if [ $# -eq 0 ]; then brightnessctl -c backlight -m info | cut -d, -f4 | tr -d %; return; fi; \
+     brightnessctl -q -c backlight set \"${2%.*}%\" && return; \
+     fi; light \"$@\"; }";
 
 /// Shell command that undoes what swayidle's timeouts did: it restores the
 /// brightness from before a dim and turns the outputs on, as
@@ -901,21 +916,13 @@ mod session_guard_tests {
             std::env::temp_dir().join(format!("regolith-powerd-test-{}-wake", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let bin = dir.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        for tool in ["light", "swaymsg"] {
-            fs::write(
-                bin.join(tool),
-                format!("#!/bin/sh\necho {tool} \"$*\" >> \"$XDG_RUNTIME_DIR/calls\"\n"),
-            )
-            .unwrap();
-            fs::set_permissions(bin.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        fake_tools(&bin, &["light", "swaymsg"]);
         let run = || {
             let _ = fs::remove_file(dir.join("calls"));
-            let status = Command::new("sh")
+            let status = Command::new("/bin/sh")
                 .arg("-c")
                 .arg(wake_cmd())
-                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("PATH", &bin)
                 .env("XDG_RUNTIME_DIR", &dir)
                 .status()
                 .unwrap();
@@ -936,6 +943,106 @@ mod session_guard_tests {
         assert!(!dir.join("regolith-powerd-sleep-held-until").exists());
         // Nothing to restore: the outputs just go on.
         assert_eq!(run(), "swaymsg output * dpms on\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `bin` with a stand-in for each of `fakes`, which appends its name and
+    /// arguments to `$XDG_RUNTIME_DIR/calls` (and, if `$FAIL` names it,
+    /// fails), plus links to the few real tools the commands use. A PATH of
+    /// `bin` alone keeps the brightness tools of the host out of the test.
+    fn fake_tools(bin: &std::path::Path, fakes: &[&str]) {
+        fs::create_dir_all(bin).unwrap();
+        for tool in fakes {
+            fs::write(
+                bin.join(tool),
+                format!(
+                    "#!/bin/sh\necho {tool} \"$*\" >> \"$XDG_RUNTIME_DIR/calls\"\n\
+                     case \" $FAIL \" in *\" {tool} \"*) exit 1;; esac\n\
+                     [ \"$1\" = -m ] || [ \"$3\" = -m ] && echo intel_backlight,backlight,600,60%,1000\n\
+                     exit 0\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(bin.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for tool in ["rm", "cat", "cut", "tr", "tee", "bc"] {
+            if let Some(real) = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| std::path::Path::new(d).join(tool))
+                .find(|p| p.exists())
+            {
+                let _ = std::os::unix::fs::symlink(real, bin.join(tool));
+            }
+        }
+    }
+
+    #[test]
+    fn the_dim_is_undone_with_brightnessctl_when_installed() {
+        use super::restore_dim_cmd;
+        let dir = std::env::temp_dir()
+            .join(format!("regolith-powerd-test-{}-brightnessctl", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fake_tools(&bin, &["light", "brightnessctl"]);
+        let run = |fail: &str| {
+            let _ = fs::remove_file(dir.join("calls"));
+            // light saves fractions
+            fs::write(dir.join("screen_brightness_old.var"), "70.00\n").unwrap();
+            let status = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(restore_dim_cmd())
+                .env("PATH", &bin)
+                .env("XDG_RUNTIME_DIR", &dir)
+                .env("FAIL", fail)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(!dir.join("screen_brightness_old.var").exists());
+            fs::read_to_string(dir.join("calls")).unwrap()
+        };
+        // brightnessctl sets it, through logind: light isn't run.
+        assert_eq!(run(""), "brightnessctl -q -c backlight set 70%\n");
+        // brightnessctl can't set it: light does, as before.
+        assert_eq!(
+            run("brightnessctl"),
+            "brightnessctl -q -c backlight set 70%\nlight -S 70.00\n"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_dim_reads_and_sets_the_brightness_with_either_tool() {
+        use super::BACKLIGHT_FN;
+        let dir =
+            std::env::temp_dir().join(format!("regolith-powerd-test-{}-dim", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let run = |tools: &[&str]| {
+            let bin = dir.join(tools.join("-"));
+            fake_tools(&bin, tools);
+            let _ = fs::remove_file(dir.join("calls"));
+            let out = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("{BACKLIGHT_FN}; backlight; backlight -S 30"))
+                .env("PATH", &bin)
+                .env("XDG_RUNTIME_DIR", &dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            (
+                String::from_utf8(out.stdout).unwrap(),
+                fs::read_to_string(dir.join("calls")).unwrap(),
+            )
+        };
+        // brightnessctl reports the percentage without the sign.
+        assert_eq!(
+            run(&["brightnessctl"]),
+            (
+                "60\n".into(),
+                "brightnessctl -c backlight -m info\nbrightnessctl -q -c backlight set 30%\n".into()
+            )
+        );
+        // Without brightnessctl, light does both, as before.
+        assert_eq!(run(&["light"]), ("".into(), "light \nlight -S 30\n".into()));
         fs::remove_dir_all(&dir).unwrap();
     }
 
