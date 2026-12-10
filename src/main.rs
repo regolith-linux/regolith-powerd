@@ -1,6 +1,7 @@
 use gio::{prelude::*, Application, ApplicationFlags};
 use glib::g_log;
 use gsettings_macro::gen_settings;
+use idle_warning::{IdleWarning, IdleWarnings, HIBERNATE_WARNING, LOGOUT_WARNING, SUSPEND_WARNING};
 use std::{
     cell::Cell,
     error::Error,
@@ -16,6 +17,7 @@ use zbus::export::futures_util::future;
 mod battery;
 mod end_session;
 mod idle_monitor;
+mod idle_warning;
 mod logind;
 mod monitor_labels;
 mod power_source;
@@ -31,10 +33,12 @@ mod secret_exchange;
 
 /// What decides the idle actions besides the settings: the power source
 /// (UPower's `OnBattery`). gnome-settings-daemon re-arms its idle timers
-/// when it changes. Whether a GNOME application inhibits suspend is checked
-/// when the sleep-inactive action is due (see [`SUSPEND_NOT_INHIBITED`]);
-/// the session inhibition bridge has the timers re-armed when that changes
-/// on an unlocked screen (see [`crate::session`]).
+/// when it changes; here a move between sources starts the idle period of
+/// the sleep-inactive action over (see [`IdleState::update`]). Whether a
+/// GNOME application inhibits suspend or logging out is checked when the
+/// sleep-inactive action is due (see [`sleep_guards`]); the session
+/// inhibition bridge has the timers re-armed when that changes on an
+/// unlocked screen (see [`crate::session`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IdleContext {
     pub on_battery: bool,
@@ -45,8 +49,16 @@ pub struct IdleContext {
 pub struct IdleState {
     context: Rc<Cell<IdleContext>>,
     reload: async_channel::Sender<()>,
-    /// Restart swayidle at the next reload even if its arguments stay the same.
+    /// Restart both swayidles at the next reload even if their commands
+    /// stay the same.
     restart: Rc<Cell<bool>>,
+    /// Start the idle period of the sleep-inactive action over at the next
+    /// reload, see [`Self::start_idle_period_over`].
+    fresh_period: Rc<Cell<bool>>,
+    /// The inhibited actions, when an inhibitor came on a locked screen,
+    /// for the next reload to take the warning down if they hold the
+    /// sleep-inactive action back (see [`Self::request_withdraw_if_held`]).
+    held_while_locked: Rc<Cell<Option<u32>>>,
     /// Undo what swayidle's timeouts did, at the next reload.
     wake: Rc<Cell<bool>>,
     /// When a suspend inhibitor went away on a locked screen, for the next
@@ -72,6 +84,8 @@ impl IdleState {
             context: Rc::new(Cell::new(IdleContext::default())),
             reload,
             restart: Rc::new(Cell::new(false)),
+            fresh_period: Rc::new(Cell::new(false)),
+            held_while_locked: Rc::new(Cell::new(None)),
             wake: Rc::new(Cell::new(false)),
             overdue_sleep: Rc::new(Cell::new(None)),
             idle_dropped: Rc::new(Cell::new(None)),
@@ -86,13 +100,40 @@ impl IdleState {
         let _ = self.startup_steps_tx.try_send(());
     }
 
-    /// Ask for swayidle to be restarted, even if its commands stay the same:
-    /// its idle countdowns start over, and stopping it runs the resume command
-    /// of every timeout that has fired (systemd stops it with SIGTERM, see
-    /// [`swayidle`]), which brightens a dimmed screen and turns the outputs
-    /// back on. Never blocks.
+    /// Ask for both swayidles to be restarted, even if their commands stay
+    /// the same: their idle countdowns start over, and stopping them runs the
+    /// resume command of every timeout that has fired (systemd stops them
+    /// with SIGTERM, see [`swayidle`]), which brightens a dimmed screen,
+    /// turns the outputs back on and takes the idle-action warning down.
+    /// Never blocks.
     pub fn request_restart(&self) {
         self.restart.set(true);
+        self.request_reload();
+    }
+
+    /// Start the idle period of the sleep-inactive action over, as after
+    /// the system resumed: the action and its warning count from now, even
+    /// though nothing swayidle runs has changed. Only the swayidle of the
+    /// sleep-inactive action is restarted, so the screen's timeouts go on,
+    /// and none of their resume commands runs: a dimmed or blanked screen
+    /// stays as it is. swayidle itself only starts its count again on
+    /// activity. Never blocks.
+    pub fn start_idle_period_over(&self) {
+        self.fresh_period.set(true);
+        self.request_reload();
+    }
+
+    /// Whether a fresh idle period was asked for since the last call.
+    fn take_fresh_period(&self) -> bool {
+        self.fresh_period.replace(false)
+    }
+
+    /// Ask for the idle-action warning to come down if `actions` (the
+    /// session manager's inhibited actions, after an inhibitor came on a
+    /// locked screen) hold the sleep-inactive action back (see
+    /// [`holds_back`]). Never blocks.
+    pub fn request_withdraw_if_held(&self, actions: u32) {
+        self.held_while_locked.set(Some(actions));
         self.request_reload();
     }
 
@@ -128,12 +169,18 @@ impl IdleState {
         request_reload(&self.reload);
     }
 
-    /// Change the context, and ask for a reload if it changed.
+    /// Change the context, and ask for a reload if it changed. A move
+    /// between power sources starts the idle period of the sleep-inactive
+    /// action over, even when both sources have the same settings.
     pub fn update(&self, f: impl FnOnce(&mut IdleContext)) {
-        let mut ctx = self.context.get();
+        let old = self.context.get();
+        let mut ctx = old;
         f(&mut ctx);
-        if ctx != self.context.get() {
+        if ctx != old {
             self.context.set(ctx);
+            if ctx.on_battery != old.on_battery {
+                self.fresh_period.set(true);
+            }
             self.request_reload();
         }
     }
@@ -246,14 +293,34 @@ impl Manager {
         self.session_settings
             .connect_idle_delay_changed(move |_| request_reload(&send_reload_event));
 
-        // swayidle runs as a systemd user unit, which starts it again when it
-        // ends; see the swayidle module. Each reload writes its config file
-        // and restarts it when the config changed.
-        let mut swayidle = swayidle::Swayidle::new(swayidle::config_path(), swayidle::restart_unit);
+        // Two swayidles, each run by a systemd user unit that starts it
+        // again when it ends (see the swayidle module): one for the screen
+        // (dim, blank, lock and the commands around a sleep cycle), one for
+        // the sleep-inactive action and its warning. Each reload writes their
+        // config files and restarts one whose config changed. A fresh idle
+        // period restarts only the second, so the screen's timeouts go on
+        // counting and none of their resume commands runs: a blanked screen
+        // stays blank, a dimmed one dimmed.
+        let mut screen = swayidle::Swayidle::new(swayidle::config_path(), swayidle::restart_unit);
+        let mut sleep =
+            swayidle::Swayidle::new(swayidle::sleep_config_path(), swayidle::restart_sleep_unit);
+        // The id that the sleep swayidle's warning requests carry, written
+        // into its config: a new one with every restart, so that the
+        // requests of the swayidle stopping (or of one an earlier instance
+        // of the daemon left running) are ignored, while a swayidle that
+        // systemd starts again on its own keeps it.
+        let mut sleep_id = std::process::id();
+        // Before any swayidle runs, so that none of its requests is missed.
+        let warnings = IdleWarnings::start();
         glib::spawn_future_local(async move {
             // Marks left by an earlier daemon's swayidle tell nothing about
             // this one's idle time.
-            for mark in [IDLE_MARK, SLEEP_DUE_MARK, SLEEP_HELD_UNTIL] {
+            for mark in [
+                IDLE_MARK,
+                SLEEP_DUE_MARK,
+                WARNING_DUE_MARK,
+                SLEEP_HELD_UNTIL,
+            ] {
                 if let Some(path) = runtime_path(mark) {
                     let _ = fs::remove_file(path);
                 }
@@ -261,36 +328,91 @@ impl Manager {
             self.idle.startup().await;
             while recv_reload_event.recv().await.is_ok() {
                 if self.idle.wake.take() {
+                    // swayidle let go of its timeouts without running their
+                    // resume commands, the warning's among them.
+                    warnings.withdraw();
                     run_shell(&wake_cmd(), "turn the screen on").await;
+                }
+                if let Some(actions) = self.idle.held_while_locked.take() {
+                    let sleep = self.sleep_timeout_in_use();
+                    if sleep.is_some_and(|s| holds_back(actions, s.action)) {
+                        warnings.withdraw();
+                    }
                 }
                 // First, so that an overdue action (below) finds the hold.
                 if let Some(since) = self.idle.idle_dropped.take() {
                     self.idle.sleep_counts_from.set(Some(since));
-                    if let Some((timeout, action)) = self.sleep_from_cmd() {
-                        let (due, hold) = hold_sleep(since, timeout);
+                    if let Some(sleep_timeout) = self.sleep_timeout_in_use() {
+                        let (due, hold) = hold_sleep(since, sleep_timeout.timeout);
+                        let action = sleep_from_cmd(&sleep_timeout);
+                        let warning = sleep_from_warning(&sleep_timeout, &warnings, sleep_id)
+                            .map(|(ahead, cmd)| (due - ahead, hold - ahead, cmd));
                         let counts_from = self.idle.sleep_counts_from.clone();
                         glib::spawn_future_local(async move {
-                            sleep_from(since, due, hold, &action, &counts_from).await
+                            sleep_from(since, due, hold, warning, &action, &counts_from).await
                         });
                     }
                 }
                 if let Some(since) = self.idle.overdue_sleep.take() {
-                    if let Some((_, action, _)) = self.sleep_cmds() {
-                        glib::spawn_future_local(
-                            async move { run_overdue_sleep(since, &action).await },
-                        );
+                    if let Some(sleep_timeout) = self.sleep_timeout_in_use() {
+                        let action = guarded_sleep_cmd(sleep_timeout.action);
+                        let warning = overdue_warning(&sleep_timeout, &warnings, sleep_id);
+                        glib::spawn_future_local(async move {
+                            run_overdue_sleep(since, &action, warning.as_deref()).await
+                        });
                     }
                 }
-                let config = swayidle::config(&swayidle_commands(&self.idle_settings()));
-                // Restarting swayidle starts its idle count again, so an
+                // Restarting a swayidle starts its idle count again, so an
                 // unchanged config leaves the running one alone (for example
                 // after a power-source change with the same action), unless
-                // a restart was asked for.
+                // a restart was asked for. A fresh idle period restarts the
+                // sleep-inactive action's swayidle only.
                 let restart = self.idle.restart.take();
-                match swayidle.apply(config, restart).await {
+                let fresh_period = self.idle.take_fresh_period();
+                let config = swayidle::config(&swayidle_commands(&self.idle_settings()));
+                match screen.apply(config, restart).await {
                     Ok(true) => g_log!(glib::LogLevel::Info, "Swayidle Reloaded"),
                     Ok(false) => {}
                     Err(e) => g_log!(glib::LogLevel::Warning, "Cannot reload swayidle: {e}"),
+                }
+                let sleep_timeout = self.sleep_timeout_in_use();
+                let sleep_config = |id| {
+                    swayidle::config(&Self::get_sleep_swayidle_commands(
+                        sleep_timeout.as_ref(),
+                        &warnings.warning_cmd(id),
+                        &warnings.close_cmd(id),
+                    ))
+                };
+                // With no sleep-inactive action, its swayidle has nothing to
+                // count, and a fresh idle period leaves it alone.
+                let fresh_period = fresh_period && sleep_timeout.is_some();
+                if !restart && !fresh_period && sleep.in_force(&sleep_config(sleep_id)) {
+                    continue;
+                }
+                // The idle period of the sleep action ends here: systemd stops
+                // the old swayidle and starts the new one, so that the new
+                // idle period, and the warning and action in it, count from
+                // this moment. The warning of the old idle period comes down
+                // now, or, if its Notify call has not been answered yet, as
+                // soon as it is. The old swayidle's own close request, when it
+                // gets to the warning's resume command, carries the old id and
+                // is ignored then; it never comes when swayidle has to be
+                // killed, nor once an idle inhibitor made it drop the
+                // timeouts that had fired (swayidle runs no resume command
+                // for those).
+                sleep_id = sleep_id.wrapping_add(1);
+                warnings.end_period();
+                let warning = sleep_timeout.as_ref().and_then(|t| t.warning.as_ref());
+                warnings.follow(sleep_id, warning);
+                match sleep.apply(sleep_config(sleep_id), true).await {
+                    Ok(_) => g_log!(
+                        glib::LogLevel::Info,
+                        "Swayidle of the sleep-inactive action Reloaded"
+                    ),
+                    Err(e) => g_log!(
+                        glib::LogLevel::Warning,
+                        "Cannot reload the swayidle of the sleep-inactive action: {e}"
+                    ),
                 }
             }
         });
@@ -298,7 +420,8 @@ impl Manager {
         Ok(())
     }
 
-    /// The settings in force that swayidle's commands are made from.
+    /// The settings in force that the screen's swayidle commands are made
+    /// from.
     fn idle_settings(&self) -> IdleSettings {
         IdleSettings {
             idle_delay: self.session_settings.idle_delay(),
@@ -310,59 +433,89 @@ impl Manager {
                 self.lockdown_settings.disable_lock_screen(),
             ),
             lock_delay: self.screensaver_settings.lock_delay(),
-            sleep: Self::sleep_timeout(
-                self.idle.get(),
-                self.power_settings.sleep_inactive_ac_type(),
-                self.power_settings.sleep_inactive_ac_timeout(),
-                self.power_settings.sleep_inactive_battery_type(),
-                self.power_settings.sleep_inactive_battery_timeout(),
-            ),
         }
     }
 
-    /// The sleep-inactive action swayidle arms, as (timeout, guarded command,
-    /// resume command), see [`Self::sleep_timeout`].
+    /// The commands of the swayidle for the sleep-inactive action `sleep`
+    /// (None: there is none): its warning, if it has one, and the action
+    /// itself, each as its words, as [`swayidle_commands`] gives them.
     ///
-    /// It is held back while a GNOME application inhibits idleness, locked or
-    /// not: in the X11 session the idle monitor stops counting idle time
-    /// then, so gnome-settings-daemon's sleep timer never fires. Unlocked,
-    /// logind's idle lock holds it back too; on a locked screen only the test
-    /// here does. When the inhibitor goes away on a locked screen, the action
-    /// counts from then (see [`sleep_from`]).
+    /// The action is held back while a GNOME application inhibits idleness,
+    /// locked or not: in the X11 session the idle monitor stops counting
+    /// idle time then, so gnome-settings-daemon's sleep timer never fires.
+    /// Unlocked, logind's idle lock holds it back too; on a locked screen
+    /// only the test here does. When the inhibitor goes away on a locked
+    /// screen, the action counts from then (see [`sleep_from`]).
     ///
     /// A suspend or hibernate action is held back while a GNOME application
     /// inhibits suspend: that inhibition holds back automatic suspend only,
     /// so logind's lock for it is weak and explicit requests (power button,
-    /// keybinding) still go through. The tests are made when the action is
-    /// due, so that a change of these inhibitors needs no new swayidle: on a
-    /// locked screen a new one would start the lock screen's blank delays
-    /// over, and stopping the old one would turn the outputs back on.
-    fn sleep_cmds(&self) -> Option<(u32, String, Option<&'static str>)> {
-        let sleep = Self::sleep_timeout(
-            self.idle.get(),
-            self.power_settings.sleep_inactive_ac_type(),
-            self.power_settings.sleep_inactive_ac_timeout(),
-            self.power_settings.sleep_inactive_battery_type(),
-            self.power_settings.sleep_inactive_battery_timeout(),
-        )?;
-        Some((sleep.timeout, guarded_sleep_cmd(sleep.action), sleep.resume))
+    /// keybinding) still go through. A logout action is held back likewise
+    /// while an application inhibits logging out (an editor with unsaved
+    /// work). The tests are made when the action is due, so that a change
+    /// of these inhibitors needs no new swayidle on a locked screen.
+    ///
+    /// The warning goes up only if the action would not be held back (see
+    /// [`guarded_warning_cmd`]). It comes ahead of the action's own timeout,
+    /// which puts it up first with the shortest timeouts, where both fall on
+    /// the same second. Both timeouts leave a mark while they have passed
+    /// with no input since, for [`sleep_from`] and [`run_overdue_sleep`].
+    ///
+    /// `warn` and `close` are the warning's requests (see
+    /// [`IdleWarnings::warning_cmd`] and [`IdleWarnings::close_cmd`]).
+    fn get_sleep_swayidle_commands(
+        sleep: Option<&SleepTimeout>,
+        warn: &str,
+        close: &str,
+    ) -> Vec<Vec<String>> {
+        let mut commands = Vec::new();
+        if let Some(sleep) = sleep {
+            if let Some(warning) = sleep.warning.as_ref() {
+                let warn = guarded_warning_cmd(sleep, warn);
+                let mut warning = Self::get_timeout_cmd(
+                    warning.delay,
+                    &format!("touch {WARNING_DUE_MARK}; {warn}"),
+                );
+                warning.append(&mut Self::get_resume_cmd(&format!(
+                    "rm -f {WARNING_DUE_MARK}; {close}"
+                )));
+                commands.push(warning);
+            }
+            let mut action = Self::get_timeout_cmd(
+                sleep.timeout,
+                &format!(
+                    "touch {SLEEP_DUE_MARK}; {}",
+                    guarded_sleep_cmd(sleep.action)
+                ),
+            );
+            let resume = match sleep.resume {
+                Some(resume_action) => format!("rm -f {SLEEP_DUE_MARK}; {resume_action}"),
+                None => format!("rm -f {SLEEP_DUE_MARK}"),
+            };
+            action.append(&mut Self::get_resume_cmd(&resume));
+            commands.push(action);
+        }
+        // swayidle (1.9) follows logind's idle lock (`BlockInhibited`) only
+        // when it is connected to logind, which it is only with a command
+        // for a logind event. Without one, an idle inhibitor on an unlocked
+        // screen would not hold the timeouts back, and they would not be
+        // armed afresh when it goes away. A lock hook that does nothing
+        // connects it, and, unlike the commands around a sleep, takes no
+        // inhibitor of its own.
+        commands.push(vec!["lock".to_owned(), ":".to_owned()]);
+        commands
     }
 
-    /// The sleep-inactive action as [`sleep_from`] runs it, as (timeout,
-    /// guarded command): the hold it set itself (see [`SLEEP_NOT_HELD`]) is
-    /// left out.
-    fn sleep_from_cmd(&self) -> Option<(u32, String)> {
-        let sleep = Self::sleep_timeout(
+    /// The sleep-inactive timeout for the current settings and context, see
+    /// [`Self::sleep_timeout`].
+    fn sleep_timeout_in_use(&self) -> Option<SleepTimeout> {
+        Self::sleep_timeout(
             self.idle.get(),
             self.power_settings.sleep_inactive_ac_type(),
             self.power_settings.sleep_inactive_ac_timeout(),
             self.power_settings.sleep_inactive_battery_type(),
             self.power_settings.sleep_inactive_battery_timeout(),
-        )?;
-        Some((
-            sleep.timeout,
-            only_if(&sleep_guards(sleep.action, false), sleep.action),
-        ))
+        )
     }
 
     /// Whether to lock the screen before the system sleeps. Keeps locking
@@ -378,9 +531,12 @@ impl Manager {
     /// The sleep-inactive timeout swayidle arms. Like gnome-settings-daemon,
     /// only the one of the power source in use is armed; the manager re-arms
     /// the timers when the source changes. None when there is nothing to
-    /// arm: the type is nothing (or interactive), or the timeout is 0, which
-    /// means never. What holds the action back is checked when it is due
-    /// (see [`Self::sleep_cmds`]).
+    /// arm: the type is nothing, or the timeout is 0, which means never.
+    /// What holds the action back is checked when it is due (see
+    /// [`Self::get_sleep_swayidle_commands`]).
+    ///
+    /// Suspend, hibernate and logout come with a warning at half the
+    /// timeout, see [`IdleWarning`].
     fn sleep_timeout(
         ctx: IdleContext,
         ac_type: SleepInactiveAcType,
@@ -388,15 +544,29 @@ impl Manager {
         battery_type: SleepInactiveBatteryType,
         battery_timeout: i32,
     ) -> Option<SleepTimeout> {
-        let ((action, resume), timeout) = if ctx.on_battery {
-            (Self::battery_sleep_cmds(battery_type), battery_timeout)
+        let ((action, resume), texts, timeout) = if ctx.on_battery {
+            (
+                Self::battery_sleep_cmds(battery_type),
+                Self::battery_warning_texts(battery_type),
+                battery_timeout,
+            )
         } else {
-            (Self::ac_sleep_cmds(ac_type), ac_timeout)
+            (
+                Self::ac_sleep_cmds(ac_type),
+                Self::ac_warning_texts(ac_type),
+                ac_timeout,
+            )
         };
+        let timeout = u32::try_from(timeout).ok().filter(|t| *t > 0)?;
         Some(SleepTimeout {
-            timeout: u32::try_from(timeout).ok().filter(|t| *t > 0)?,
+            timeout,
             action: action?,
             resume,
+            warning: texts.map(|(summary, body)| IdleWarning {
+                delay: IdleWarning::delay(timeout),
+                summary,
+                body,
+            }),
         })
     }
 
@@ -409,9 +579,8 @@ impl Manager {
             Hibernate => (Some("systemctl hibernate"), None),
             Blank => (Some(DISPLAY_OFF), Some(DISPLAY_ON)),
             Shutdown => (Some("poweroff"), None),
-            Logout => (Some("gnome-session-quit --no-prompt"), None),
-            // TODO: Show some gui prompt to the user; until then, do nothing
-            Interactive => (None, None),
+            Logout => (Some(LOGOUT), None),
+            Interactive => (Some(ASK_TO_POWER_OFF), None),
             _ => (None, None),
         }
     }
@@ -426,10 +595,35 @@ impl Manager {
             Hibernate => (Some("systemctl hibernate"), None),
             Blank => (Some(DISPLAY_OFF), Some(DISPLAY_ON)),
             Shutdown => (Some("poweroff"), None),
-            Logout => (Some("gnome-session-quit --no-prompt"), None),
-            // TODO: Show some gui prompt to the user; until then, do nothing
-            Interactive => (None, None),
+            Logout => (Some(LOGOUT), None),
+            Interactive => (Some(ASK_TO_POWER_OFF), None),
             _ => (None, None),
+        }
+    }
+
+    /// The warning texts for the sleep-inactive type on AC, (summary, body),
+    /// or None if it does not warn.
+    fn ac_warning_texts(action: SleepInactiveAcType) -> Option<(&'static str, &'static str)> {
+        use SleepInactiveAcType::*;
+        match action {
+            Suspend => Some(SUSPEND_WARNING),
+            Hibernate => Some(HIBERNATE_WARNING),
+            Logout => Some(LOGOUT_WARNING),
+            _ => None,
+        }
+    }
+
+    /// The warning texts for the sleep-inactive type on battery, as
+    /// [`Self::ac_warning_texts`].
+    fn battery_warning_texts(
+        action: SleepInactiveBatteryType,
+    ) -> Option<(&'static str, &'static str)> {
+        use SleepInactiveBatteryType::*;
+        match action {
+            Suspend => Some(SUSPEND_WARNING),
+            Hibernate => Some(HIBERNATE_WARNING),
+            Logout => Some(LOGOUT_WARNING),
+            _ => None,
         }
     }
 
@@ -512,12 +706,10 @@ struct IdleSettings {
     locks: LockTriggers,
     /// `lock-delay`, seconds from the blank to the idle lock
     lock_delay: u32,
-    /// The sleep-inactive timeout of the power source in use, if any; what
-    /// holds it back is checked when it is due (see [`Manager::sleep_cmds`])
-    sleep: Option<SleepTimeout>,
 }
 
-/// swayidle's commands for `settings`, each as its words:
+/// The commands of the swayidle for the screen for `settings`, each as its
+/// words:
 /// `timeout <seconds> <command> [resume <command>]`, `before-sleep
 /// <command>`, `after-resume <command>` and `lock <command>`. Each is a
 /// line of swayidle's config file (see [`swayidle::config`]).
@@ -531,7 +723,8 @@ fn swayidle_commands(settings: &IdleSettings) -> Vec<Vec<String>> {
     // itself through logind's idle lock while the screen is unlocked; on a
     // locked screen, where only the locked-screen blanking goes on, they
     // leave themselves out (as does the sleep-inactive action, see
-    // [`Manager::sleep_cmds`]). In the background nothing runs at all.
+    // [`Manager::get_sleep_swayidle_commands`]). In the background nothing
+    // runs at all.
     let usual_idle = [SESSION_IN_FOREGROUND, IDLE_NOT_INHIBITED];
 
     if let Some(dim_timeout_sec) = times.dim {
@@ -570,20 +763,6 @@ fn swayidle_commands(settings: &IdleSettings) -> Vec<Vec<String>> {
     // (see [`blank_fresh_lock`])
     commands.push(idle_mark_command());
 
-    if let Some(sleep) = &settings.sleep {
-        // The mark tells [`run_overdue_sleep`] that the timeout has passed
-        // with no input since.
-        let action = guarded_sleep_cmd(sleep.action);
-        let mut timeout =
-            Manager::get_timeout_cmd(sleep.timeout, &format!("touch {SLEEP_DUE_MARK}; {action}"));
-        let resume = match sleep.resume {
-            Some(resume_action) => format!("rm -f {SLEEP_DUE_MARK}; {resume_action}"),
-            None => format!("rm -f {SLEEP_DUE_MARK}"),
-        };
-        timeout.append(&mut Manager::get_resume_cmd(&resume));
-        commands.push(timeout);
-    }
-
     let pause_audio = "playerctl -a pause";
     let before_sleep = if settings.locks.before_sleep {
         format!("{DISPLAY_OFF};{lock_screen};{pause_audio};sleep 1")
@@ -614,10 +793,11 @@ fn dim_cmd(idle_brightness: i32) -> String {
 #[cfg(test)]
 mod swayidle_config_tests {
     use super::{
-        blank_while_locked_commands, dim_cmd, guarded_sleep_cmd, only_if, restore_dim_cmd,
-        swayidle, swayidle_commands, IdleSettings, LockTriggers, Manager, SleepTimeout,
-        DISPLAY_OFF, DISPLAY_ON, IDLE_MARK, IDLE_NOT_INHIBITED, JUST_LOCKED_BLANK_SECS,
-        LOCKED_BLANK_SECS, LOCKER, LOCK_WAIT, SESSION_IN_FOREGROUND, SLEEP_DUE_MARK,
+        blank_while_locked_commands, dim_cmd, guarded_sleep_cmd, guarded_warning_cmd, only_if,
+        restore_dim_cmd, swayidle, swayidle_commands, IdleContext, IdleSettings, LockTriggers,
+        Manager, SleepInactiveAcType, SleepInactiveBatteryType, SleepTimeout, DISPLAY_OFF,
+        DISPLAY_ON, IDLE_MARK, IDLE_NOT_INHIBITED, JUST_LOCKED_BLANK_SECS, LOCKED_BLANK_SECS,
+        LOCKER, LOCK_WAIT, SESSION_IN_FOREGROUND, SLEEP_DUE_MARK, WARNING_DUE_MARK,
     };
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
@@ -636,28 +816,53 @@ mod swayidle_config_tests {
                 on_request: true,
             },
             lock_delay: 0,
-            sleep: Some(SleepTimeout {
-                timeout: 1200,
-                action: "systemctl suspend",
-                resume: None,
-            }),
         }
     }
 
-    /// The lines of swayidle's config file for `settings`, each with its
-    /// words as swayidle reads them, joined by " | ", and the long commands
-    /// written as `<name>`.
+    /// The lines of the screen swayidle's config file for `settings`, each
+    /// with its words as swayidle reads them, joined by " | ", and the long
+    /// commands written as `<name>`.
     fn config(settings: &IdleSettings) -> Vec<String> {
         let config = swayidle::config(&swayidle_commands(settings));
+        named(&config, settings.idle_brightness, vec![])
+    }
+
+    /// The warning's requests the sleep swayidle's config is made with.
+    const WARN: &str = "p='/run/user/1000/fifo'; printf 'warn %s\\n' 7 1<>\"$p\"";
+    const CLOSE: &str = "p='/run/user/1000/fifo'; printf 'close %s\\n' 7 1<>\"$p\"";
+
+    /// The lines of the sleep swayidle's config file for `sleep`, as
+    /// [`config`] gives them.
+    fn sleep_config(sleep: Option<&SleepTimeout>) -> Vec<String> {
+        let config = swayidle::config(&Manager::get_sleep_swayidle_commands(sleep, WARN, CLOSE));
+        let mut names = vec![(
+            format!("rm -f {WARNING_DUE_MARK}; {CLOSE}"),
+            "<warning not due>; <close>".to_string(),
+        )];
+        if let Some(sleep) = sleep {
+            names.push((
+                format!(
+                    "touch {WARNING_DUE_MARK}; {}",
+                    guarded_warning_cmd(sleep, WARN)
+                ),
+                "<warning due, guarded>".into(),
+            ));
+        }
+        named(&config, 30, names)
+    }
+
+    /// The lines of swayidle's `config`, as [`config`] gives them, with the
+    /// commands in `names` written as their names too.
+    fn named(config: &str, idle_brightness: i32, mut names: Vec<(String, String)>) -> Vec<String> {
         let lock = Manager::get_lock_cmd(LOCKER, LOCK_WAIT);
         let while_locked = blank_while_locked_commands();
         let [just_locked, locked] = &while_locked[..] else {
             panic!("expected two timeouts while locked");
         };
         assert_eq!(just_locked[4], locked[4]);
-        let mut names = vec![
+        names.extend([
             (
-                only_if(&USUAL_IDLE, &dim_cmd(settings.idle_brightness)),
+                only_if(&USUAL_IDLE, &dim_cmd(idle_brightness)),
                 "<dim>".to_string(),
             ),
             (restore_dim_cmd(), "<restore>".into()),
@@ -676,7 +881,7 @@ mod swayidle_config_tests {
             (lock.clone(), "<lock>".into()),
             (DISPLAY_OFF.to_string(), "<off>".into()),
             (DISPLAY_ON.to_string(), "<on>".into()),
-        ];
+        ]);
         // The sleep-inactive action marks itself due and checks what holds
         // it back.
         for (action, short) in [
@@ -693,7 +898,7 @@ mod swayidle_config_tests {
             // before-sleep joins several commands
             None => word.replace(&lock, "<lock>").replace(DISPLAY_OFF, "<off>"),
         };
-        swayidle::split_config(&config)
+        swayidle::split_config(config)
             .into_iter()
             .map(|words| words.into_iter().map(name).collect::<Vec<_>>().join(" | "))
             .collect()
@@ -725,10 +930,12 @@ mod swayidle_config_tests {
     const BEFORE_SLEEP: &str = "before-sleep | <off>;playerctl -a pause;sleep 1";
     const AFTER_RESUME: &str = "after-resume | <on>";
     const LOCK: &str = "lock | <lock>";
+    /// The sleep swayidle's lock hook, which does nothing
+    const HOOK: &str = "lock | :";
 
     #[test]
     fn config_follows_the_idle_times() {
-        let tail = [SUSPEND, LOCK_BEFORE_SLEEP, AFTER_RESUME, LOCK];
+        let tail = [LOCK_BEFORE_SLEEP, AFTER_RESUME, LOCK];
         assert_eq!(config(&defaults()), lines(&[DIM, BLANK, IDLE_LOCK], &tail));
         let dim_off = IdleSettings {
             idle_dim: false,
@@ -784,7 +991,7 @@ mod swayidle_config_tests {
     #[test]
     fn config_follows_the_lock_settings() {
         let tail = |before_sleep, lock: &[&'static str]| {
-            [&[SUSPEND, before_sleep, AFTER_RESUME][..], lock].concat()
+            [&[before_sleep, AFTER_RESUME][..], lock].concat()
         };
         let with = |idle, before_sleep, on_request, lock_delay| IdleSettings {
             locks: LockTriggers {
@@ -822,32 +1029,39 @@ mod swayidle_config_tests {
 
     #[test]
     fn config_follows_the_sleep_action() {
-        let tail = [LOCK_BEFORE_SLEEP, AFTER_RESUME, LOCK];
-        let blank = IdleSettings {
-            sleep: Some(SleepTimeout {
-                timeout: 600,
-                action: DISPLAY_OFF,
-                resume: Some(DISPLAY_ON),
-            }),
-            ..defaults()
+        // The sleep-inactive action has a swayidle of its own, so the
+        // screen's config is the same whatever the action is (see above).
+        let blank = SleepTimeout {
+            timeout: 600,
+            action: DISPLAY_OFF,
+            resume: Some(DISPLAY_ON),
+            warning: None,
         };
         assert_eq!(
-            config(&blank),
-            lines(
-                &[DIM, BLANK, IDLE_LOCK],
-                &[
-                    &["timeout | 600 | <due, guarded> <off> | resume | <not due>; <on>"][..],
-                    &tail[..]
-                ]
-                .concat()
-            )
+            sleep_config(Some(&blank)),
+            [
+                "timeout | 600 | <due, guarded> <off> | resume | <not due>; <on>",
+                HOOK
+            ]
         );
-        // Nothing to do, or suspend held back by an inhibitor
-        let nothing = IdleSettings {
-            sleep: None,
-            ..defaults()
-        };
-        assert_eq!(config(&nothing), lines(&[DIM, BLANK, IDLE_LOCK], &tail));
+        // Suspend warns at half the timeout first.
+        let suspend = Manager::sleep_timeout(
+            IdleContext::default(),
+            SleepInactiveAcType::Suspend,
+            1200,
+            SleepInactiveBatteryType::Nothing,
+            0,
+        );
+        assert_eq!(
+            sleep_config(suspend.as_ref()),
+            [
+                "timeout | 600 | <warning due, guarded> | resume | <warning not due>; <close>",
+                SUSPEND,
+                HOOK
+            ]
+        );
+        // Nothing to do: only the lock hook
+        assert_eq!(sleep_config(None), [HOOK]);
     }
 
     #[test]
@@ -932,7 +1146,8 @@ mod swayidle_config_tests {
     }
 }
 
-/// Ask [`Manager::run`] to bring swayidle in line with the current settings.
+/// Ask [`Manager::run`] to bring the swayidles in line with the current
+/// settings.
 ///
 /// Never blocks. The receiver runs on this same main context, so waiting
 /// for room in the channel would wait forever: GSettings emits one `changed`
@@ -946,8 +1161,50 @@ fn request_reload(reload: &async_channel::Sender<()>) {
 
 #[cfg(test)]
 mod reload_tests {
-    use super::request_reload;
+    use super::{request_reload, IdleState};
     use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn a_power_source_move_or_a_resume_starts_the_idle_period_over() {
+        let (send, recv) = async_channel::bounded(1);
+        let idle = IdleState::new(send);
+        // A restart is no fresh period of its own (it restarts both
+        // swayidles anyway).
+        idle.request_restart();
+        assert_eq!(recv.try_recv(), Ok(()));
+        assert!(!idle.take_fresh_period());
+        assert!(idle.restart.take());
+        // A source move is, once.
+        idle.update(|c| c.on_battery = true);
+        assert_eq!(recv.try_recv(), Ok(()));
+        assert!(idle.take_fresh_period());
+        assert!(!idle.take_fresh_period());
+        // The same source again is no change at all.
+        idle.update(|c| c.on_battery = true);
+        assert!(recv.try_recv().is_err());
+        assert!(!idle.take_fresh_period());
+        idle.update(|c| c.on_battery = false);
+        assert_eq!(recv.try_recv(), Ok(()));
+        assert!(idle.take_fresh_period());
+        // A resume (or a logout inhibitor change, unlocked) is too.
+        idle.start_idle_period_over();
+        assert_eq!(recv.try_recv(), Ok(()));
+        assert!(idle.take_fresh_period());
+        assert!(!idle.restart.get());
+    }
+
+    #[test]
+    fn an_inhibitor_on_a_locked_screen_asks_to_check_the_warning() {
+        let (send, recv) = async_channel::bounded(1);
+        let idle = IdleState::new(send);
+        idle.request_withdraw_if_held(8);
+        assert_eq!(recv.try_recv(), Ok(()));
+        // The latest inhibited actions count.
+        idle.request_withdraw_if_held(4);
+        assert_eq!(idle.held_while_locked.take(), Some(4));
+        assert_eq!(idle.held_while_locked.take(), None);
+        assert!(!idle.take_fresh_period());
+    }
 
     #[test]
     fn reload_requests_never_block_and_coalesce() {
@@ -970,6 +1227,42 @@ mod reload_tests {
         // Once it has been taken, the next request queues a new one.
         request_reload(&send);
         assert_eq!(recv.try_recv(), Ok(()));
+    }
+}
+
+/// The interactive idle action: ask gnome-session to power off, which asks
+/// the user first through the end-session dialog, as gnome-settings-daemon
+/// does. gnome-session answers the call only once the session ends or the
+/// user cancels, and swayidle waits for its commands, so no answer is
+/// waited for.
+const ASK_TO_POWER_OFF: &str = "busctl --user --expect-reply=no call \
+     org.gnome.SessionManager /org/gnome/SessionManager \
+     org.gnome.SessionManager Shutdown";
+
+/// The logout idle action.
+const LOGOUT: &str = "gnome-session-quit --no-prompt";
+
+#[cfg(test)]
+mod interactive_tests {
+    use super::ASK_TO_POWER_OFF;
+    use std::process::Command;
+
+    #[test]
+    fn interactive_asks_the_session_to_power_off_without_waiting() {
+        // busctl stands in as a shell function that prints its arguments,
+        // each in brackets.
+        let busctl = "busctl() { for arg in \"$@\"; do printf '[%s]' \"$arg\"; done; }\n";
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(format!("{busctl}{ASK_TO_POWER_OFF}"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "[--user][--expect-reply=no][call][org.gnome.SessionManager]\
+             [/org/gnome/SessionManager][org.gnome.SessionManager][Shutdown]"
+        );
     }
 }
 
@@ -1003,8 +1296,8 @@ fn restore_dim_cmd() -> String {
 /// would go without the before-sleep commands.
 fn wake_cmd() -> String {
     format!(
-        "{}; rm -f \"{LOCKED_BLANK_MARK}\" {IDLE_MARK} {SLEEP_DUE_MARK} \"{SLEEP_HELD_UNTIL}\"; \
-         {DISPLAY_ON}",
+        "{}; rm -f \"{LOCKED_BLANK_MARK}\" {IDLE_MARK} {SLEEP_DUE_MARK} {WARNING_DUE_MARK} \
+         \"{SLEEP_HELD_UNTIL}\"; {DISPLAY_ON}",
         restore_dim_cmd()
     )
 }
@@ -1073,25 +1366,93 @@ const IDLE_NOT_INHIBITED: &str = not_inhibited!(8);
 /// Shell test: no GNOME application inhibits suspend (the suspend bit, 4).
 const SUSPEND_NOT_INHIBITED: &str = not_inhibited!(4);
 
+/// Shell test: no GNOME application inhibits logging out (the logout bit, 1).
+const LOGOUT_NOT_INHIBITED: &str = not_inhibited!(1);
+
+/// Whether `action` suspends or hibernates the machine.
+fn suspends(action: &str) -> bool {
+    matches!(action, "systemctl suspend" | "systemctl hibernate")
+}
+
 /// What holds the sleep-inactive `action` back, as shell tests: a session
 /// in the background, an idle inhibitor (locked or not), with `held` the
-/// hold [`sleep_from`] sets, and for suspend and hibernate a suspend
-/// inhibitor.
+/// hold [`sleep_from`] sets, for suspend and hibernate a suspend inhibitor,
+/// and for logout a logout inhibitor.
 fn sleep_guards(action: &str, held: bool) -> Vec<&'static str> {
     let mut tests = vec![SESSION_IN_FOREGROUND, IDLE_NOT_INHIBITED];
     if held {
         tests.push(SLEEP_NOT_HELD);
     }
-    if matches!(action, "systemctl suspend" | "systemctl hibernate") {
+    if suspends(action) {
         tests.push(SUSPEND_NOT_INHIBITED);
     }
+    if action == LOGOUT {
+        tests.push(LOGOUT_NOT_INHIBITED);
+    }
     tests
+}
+
+/// Whether the session manager's inhibited `actions` hold the sleep-inactive
+/// `action` back, as the inhibitor tests of [`sleep_guards`] do.
+fn holds_back(actions: u32, action: &str) -> bool {
+    use session::{INHIBIT_IDLE, INHIBIT_LOGOUT, INHIBIT_SUSPEND};
+    actions & INHIBIT_IDLE != 0
+        || (suspends(action) && actions & INHIBIT_SUSPEND != 0)
+        || (action == LOGOUT && actions & INHIBIT_LOGOUT != 0)
 }
 
 /// The sleep-inactive `action` as swayidle runs it, with what holds it back
 /// (see [`sleep_guards`]) checked first. A single line.
 fn guarded_sleep_cmd(action: &str) -> String {
     only_if(&sleep_guards(action, true), action)
+}
+
+/// The sleep-inactive action as [`sleep_from`] runs it: the hold it set
+/// itself (see [`SLEEP_NOT_HELD`]) is left out.
+fn sleep_from_cmd(sleep: &SleepTimeout) -> String {
+    only_if(&sleep_guards(sleep.action, false), sleep.action)
+}
+
+/// How many seconds the warning of `sleep` goes up before the action, if
+/// it has one.
+fn warning_ahead(sleep: &SleepTimeout) -> Option<u32> {
+    let warning = sleep.warning.as_ref()?;
+    Some(sleep.timeout.saturating_sub(warning.delay))
+}
+
+/// The warning request `warn` for the sleep-inactive action `sleep`, with
+/// what would hold the action back checked first: the warning goes up only
+/// if the action would run. A hold set by [`sleep_from`] holds it back until
+/// as long before the held action as the warning's own lead (see
+/// [`sleep_not_held_for`]). A single line.
+fn guarded_warning_cmd(sleep: &SleepTimeout, warn: &str) -> String {
+    let hold = sleep_not_held_for(warning_ahead(sleep).unwrap_or(0));
+    let mut tests: Vec<&str> = sleep_guards(sleep.action, false);
+    tests.push(hold.as_str());
+    only_if(&tests, warn)
+}
+
+/// The warning [`sleep_from`] puts up for the swayidle of `sleep` with the
+/// id `swayidle`, as (its lead on the action, the guarded command), if the
+/// action warns. Like the action there, it leaves the hold out.
+fn sleep_from_warning(
+    sleep: &SleepTimeout,
+    warnings: &IdleWarnings,
+    swayidle: u32,
+) -> Option<(Duration, String)> {
+    let ahead = warning_ahead(sleep)?;
+    let warn = only_if(
+        &sleep_guards(sleep.action, false),
+        &warnings.warning_cmd(swayidle),
+    );
+    Some((Duration::from_secs(ahead.into()), warn))
+}
+
+/// The warning [`run_overdue_sleep`] puts up for the swayidle of `sleep`
+/// with the id `swayidle`, guarded as swayidle's own, if the action warns.
+fn overdue_warning(sleep: &SleepTimeout, warnings: &IdleWarnings, swayidle: u32) -> Option<String> {
+    sleep.warning.as_ref()?;
+    Some(guarded_warning_cmd(sleep, &warnings.warning_cmd(swayidle)))
 }
 
 /// [`SLEEP_HELD_UNTIL`], for `concat!`.
@@ -1113,6 +1474,15 @@ const SLEEP_NOT_HELD: &str = concat!(
     "&& [ \"$(date +%s)\" -lt \"$h\" ]; }"
 );
 
+/// Shell test: [`SLEEP_HELD_UNTIL`] holds no time more than `ahead` seconds
+/// to come (with 0, as [`SLEEP_NOT_HELD`]).
+fn sleep_not_held_for(ahead: u32) -> String {
+    format!(
+        "! {{ h=$(cat \"{SLEEP_HELD_UNTIL}\" 2>/dev/null) && [ \"$h\" -eq \"$h\" ] 2>/dev/null \
+         && [ \"$(($(date +%s) + {ahead}))\" -lt \"$h\" ]; }}"
+    )
+}
+
 /// Shell command that runs `cmd` only if every one of the shell `tests` holds.
 /// It is a single line if `cmd` is.
 fn only_if(tests: &[&str], cmd: &str) -> String {
@@ -1121,7 +1491,10 @@ fn only_if(tests: &[&str], cmd: &str) -> String {
 
 #[cfg(test)]
 mod session_guard_tests {
-    use super::{only_if, sleep_guards, IDLE_NOT_INHIBITED, SESSION_IN_FOREGROUND, SLEEP_NOT_HELD};
+    use super::{
+        only_if, sleep_guards, sleep_not_held_for, IDLE_NOT_INHIBITED, LOGOUT,
+        SESSION_IN_FOREGROUND, SLEEP_NOT_HELD,
+    };
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
     /// Run `only_if(tests, "echo ran")` through `sh -c`, as swayidle does,
@@ -1211,6 +1584,57 @@ mod session_guard_tests {
     }
 
     #[test]
+    fn idle_logout_is_held_back_by_a_logout_inhibitor() {
+        let logout = sleep_guards(LOGOUT, false);
+        let suspend = sleep_guards("systemctl suspend", false);
+        type Case<'a> = (&'a [&'a str], bool, Option<&'a str>, bool);
+        let cases: [Case; 9] = [
+            (&logout, true, Some("u 0"), true),
+            (&logout, true, Some("u 1"), false),
+            (&logout, true, Some("u 9"), false),
+            (&logout, true, Some("u 8"), false),
+            // A suspend inhibitor does not hold back a logout
+            (&logout, true, Some("u 4"), true),
+            (&logout, false, Some("u 0"), false),
+            (&logout, true, None, true),
+            // nor a logout inhibitor a suspend
+            (&suspend, true, Some("u 1"), true),
+            (&suspend, true, Some("u 5"), false),
+        ];
+        for (i, (tests, active, actions, ran)) in cases.into_iter().enumerate() {
+            assert_eq!(
+                runs(&format!("logout-{i}"), tests, active, actions, None),
+                ran,
+                "case {i}: active {active}, InhibitedActions {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_warning_is_held_as_long_before_the_held_action_as_its_lead() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let held = |name: &str, ahead: u32, until: Option<String>| {
+            let test = sleep_not_held_for(ahead);
+            !runs(name, &[test.as_str()], true, Some("u 0"), until.as_deref())
+        };
+        // The action is held for 60 s more; a warning 10 s ahead of it for
+        // 50 s more, and one 70 s ahead of it not at all.
+        let until = Some(format!("{}\n", now + 60));
+        assert!(held("lead-10", 10, until.clone()));
+        assert!(!held("lead-70", 70, until.clone()));
+        // With no lead, as the action's own hold.
+        assert!(held("lead-0", 0, until));
+        assert!(!held("lead-past", 0, Some(format!("{}\n", now - 1))));
+        assert!(!held("lead-none", 10, None));
+        assert!(!held("lead-garbage", 10, Some("soon\n".into())));
+        let cmd = only_if(&[sleep_not_held_for(5).as_str()], "true");
+        assert!(!cmd.contains('\n'));
+    }
+
+    #[test]
     fn the_sleep_hold_holds_until_its_time() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1262,12 +1686,14 @@ mod session_guard_tests {
         fs::write(dir.join("regolith-powerd-locked-blank"), "").unwrap();
         fs::write(dir.join("regolith-powerd-idle"), "").unwrap();
         fs::write(dir.join("regolith-powerd-sleep-due"), "").unwrap();
+        fs::write(dir.join("regolith-powerd-warning-due"), "").unwrap();
         fs::write(dir.join("regolith-powerd-sleep-held-until"), "1\n").unwrap();
         assert_eq!(run(), "light -S 70\nswaymsg output * dpms on\n");
         assert!(!dir.join("screen_brightness_old.var").exists());
         assert!(!dir.join("regolith-powerd-locked-blank").exists());
         assert!(!dir.join("regolith-powerd-idle").exists());
         assert!(!dir.join("regolith-powerd-sleep-due").exists());
+        assert!(!dir.join("regolith-powerd-warning-due").exists());
         assert!(!dir.join("regolith-powerd-sleep-held-until").exists());
         // Nothing to restore: the outputs just go on.
         assert_eq!(run(), "swaymsg output * dpms on\n");
@@ -1346,6 +1772,10 @@ const IDLE_MARK: &str = "$XDG_RUNTIME_DIR/regolith-powerd-idle";
 /// Present while the sleep-inactive timeout has passed with no input since.
 const SLEEP_DUE_MARK: &str = "$XDG_RUNTIME_DIR/regolith-powerd-sleep-due";
 
+/// Present while the timeout of the sleep-inactive action's warning has
+/// passed with no input since.
+const WARNING_DUE_MARK: &str = "$XDG_RUNTIME_DIR/regolith-powerd-warning-due";
+
 /// The file a `$XDG_RUNTIME_DIR/...` path of the shell commands names here.
 fn runtime_path(shell_path: &str) -> Option<PathBuf> {
     let name = shell_path.strip_prefix("$XDG_RUNTIME_DIR/")?;
@@ -1397,9 +1827,18 @@ pub(crate) async fn blank_fresh_lock(locked_since: Instant) {
 ///
 /// Restarting swayidle for the change instead, as on an unlocked screen,
 /// would turn the outputs on and start the lock screen's delays over.
-async fn run_overdue_sleep(since: Instant, action: &str) {
+///
+/// Likewise the action's `warning` (the guarded command), if it has one,
+/// goes up now when its own timeout had passed already with no input since,
+/// and the action is not overdue yet: the warning was held back when it was
+/// due, and the action would otherwise come without one.
+async fn run_overdue_sleep(since: Instant, action: &str, warning: Option<&str>) {
     if marked_since(SLEEP_DUE_MARK, since) {
         run_shell(action, "run the sleep-inactive action").await;
+    } else if let Some(warning) = warning {
+        if marked_since(WARNING_DUE_MARK, since) {
+            run_shell(warning, "warn of the sleep-inactive action").await;
+        }
     }
 }
 
@@ -1439,21 +1878,42 @@ fn hold_sleep(since: Instant, timeout: u32) -> (SystemTime, SystemTime) {
 /// `hold` and not removed by input since, means no input since `since`: the
 /// action runs here. A timeout after `hold` (after input since `since`, or
 /// within the last second before `due`) runs it in swayidle.
+///
+/// The action's `warning`, if it has one, goes up the same way at its own
+/// time before `due`: (that time, its hold, the guarded command). swayidle's
+/// warning timeout is held back until then by the same hold (see
+/// [`guarded_warning_cmd`]), and leaves [`WARNING_DUE_MARK`].
 async fn sleep_from(
     since: Instant,
     due: SystemTime,
     hold: SystemTime,
+    warning: Option<(SystemTime, SystemTime, String)>,
     action: &str,
     counts_from: &Cell<Option<Instant>>,
 ) {
+    if let Some((warn_at, warn_hold, warn)) = warning {
+        glib::timeout_future(
+            warn_at
+                .duration_since(SystemTime::now())
+                .unwrap_or_default(),
+        )
+        .await;
+        if counts_from.get() == Some(since) && made_before(WARNING_DUE_MARK, warn_hold) {
+            run_shell(&warn, "warn of the sleep-inactive action").await;
+        }
+    }
     glib::timeout_future(due.duration_since(SystemTime::now()).unwrap_or_default()).await;
-    let held_back = runtime_path(SLEEP_DUE_MARK)
-        .and_then(|path| fs::metadata(path).ok())
-        .and_then(|meta| meta.modified().ok())
-        .is_some_and(|made| made < hold);
-    if counts_from.get() == Some(since) && held_back {
+    if counts_from.get() == Some(since) && made_before(SLEEP_DUE_MARK, hold) {
         run_shell(action, "run the sleep-inactive action").await;
     }
+}
+
+/// Whether the mark `shell_path` is present and was made before `at`.
+fn made_before(shell_path: &str, at: SystemTime) -> bool {
+    runtime_path(shell_path)
+        .and_then(|path| fs::metadata(path).ok())
+        .and_then(|meta| meta.modified().ok())
+        .is_some_and(|made| made < at)
 }
 
 /// Marks that the outputs were turned off by [`blank_while_locked_commands`], so
@@ -1797,37 +2257,66 @@ const LOCKER: &str = concat!(
 );
 
 /// A sleep-inactive timeout for swayidle: after `timeout` seconds idle run
-/// `action`, and `resume` when the user comes back.
+/// `action`, and `resume` when the user comes back. `warning`, if any, goes
+/// up before.
 #[derive(Debug, PartialEq)]
 struct SleepTimeout {
     timeout: u32,
     action: &'static str,
     resume: Option<&'static str>,
+    warning: Option<IdleWarning>,
 }
 
 #[cfg(test)]
 mod idle_tests {
     use super::{
-        guarded_sleep_cmd, IdleContext, IdleState, Manager, SleepInactiveAcType as Ac,
-        SleepInactiveBatteryType as Battery, SleepTimeout, DISPLAY_OFF, DISPLAY_ON,
-        SUSPEND_NOT_INHIBITED,
+        guarded_sleep_cmd, guarded_warning_cmd, holds_back, sleep_from_cmd, IdleContext, IdleState,
+        IdleWarning, Manager, SleepInactiveAcType as Ac, SleepInactiveBatteryType as Battery,
+        SleepTimeout, ASK_TO_POWER_OFF, DISPLAY_OFF, DISPLAY_ON, HIBERNATE_WARNING,
+        IDLE_NOT_INHIBITED, LOGOUT, LOGOUT_NOT_INHIBITED, LOGOUT_WARNING, SESSION_IN_FOREGROUND,
+        SLEEP_DUE_MARK, SLEEP_NOT_HELD, SUSPEND_NOT_INHIBITED, SUSPEND_WARNING, WARNING_DUE_MARK,
     };
 
     const ON_AC: IdleContext = IdleContext { on_battery: false };
     const ON_BATTERY: IdleContext = IdleContext { on_battery: true };
 
-    #[test]
-    fn only_the_sleep_action_of_the_power_source_in_use_is_armed() {
-        let suspend = |timeout| SleepTimeout {
+    fn warning(delay: u32, (summary, body): (&'static str, &'static str)) -> Option<IdleWarning> {
+        Some(IdleWarning {
+            delay,
+            summary,
+            body,
+        })
+    }
+
+    fn suspend(timeout: u32) -> SleepTimeout {
+        SleepTimeout {
             timeout,
             action: "systemctl suspend",
             resume: None,
-        };
-        let blank = |timeout| SleepTimeout {
+            warning: warning(timeout / 2, SUSPEND_WARNING),
+        }
+    }
+
+    fn logout(timeout: u32) -> SleepTimeout {
+        SleepTimeout {
+            timeout,
+            action: LOGOUT,
+            resume: None,
+            warning: warning(timeout / 2, LOGOUT_WARNING),
+        }
+    }
+
+    fn blank(timeout: u32) -> SleepTimeout {
+        SleepTimeout {
             timeout,
             action: DISPLAY_OFF,
             resume: Some(DISPLAY_ON),
-        };
+            warning: None,
+        }
+    }
+
+    #[test]
+    fn only_the_sleep_action_of_the_power_source_in_use_is_armed() {
         assert_eq!(
             Manager::sleep_timeout(ON_AC, Ac::Suspend, 1200, Battery::Blank, 300),
             Some(suspend(1200))
@@ -1894,6 +2383,203 @@ mod idle_tests {
         idle.update(|c| c.on_battery = true);
         assert_eq!(recv.try_recv(), Ok(()));
         assert!(recv.try_recv().is_err());
+    }
+
+    #[test]
+    fn idle_logout_is_held_back_while_logging_out_is_inhibited() {
+        // Checked when the action is due, as the suspend inhibitor is for
+        // suspend and hibernate: the timeout stays armed.
+        for ctx in [ON_AC, ON_BATTERY] {
+            let sleep = Manager::sleep_timeout(ctx, Ac::Logout, 60, Battery::Logout, 60).unwrap();
+            assert_eq!(sleep, logout(60));
+            let cmd = guarded_sleep_cmd(sleep.action);
+            assert!(cmd.contains(LOGOUT_NOT_INHIBITED), "{cmd}");
+            assert!(!cmd.contains(SUSPEND_NOT_INHIBITED), "{cmd}");
+        }
+        // Suspend and hibernate follow the suspend inhibitor only, the other
+        // actions neither.
+        for action in ["systemctl suspend", "systemctl hibernate"] {
+            assert!(!guarded_sleep_cmd(action).contains(LOGOUT_NOT_INHIBITED));
+        }
+        for action in [DISPLAY_OFF, "poweroff", ASK_TO_POWER_OFF] {
+            let cmd = guarded_sleep_cmd(action);
+            assert!(!cmd.contains(LOGOUT_NOT_INHIBITED), "{cmd}");
+            assert!(!cmd.contains(SUSPEND_NOT_INHIBITED), "{cmd}");
+            // Idleness and the foreground hold every action back.
+            assert!(cmd.contains(IDLE_NOT_INHIBITED) && cmd.contains(SESSION_IN_FOREGROUND));
+        }
+    }
+
+    #[test]
+    fn suspend_hibernate_and_logout_warn_at_half_the_timeout() {
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Hibernate, 7, Battery::Nothing, 0),
+            Some(SleepTimeout {
+                timeout: 7,
+                action: "systemctl hibernate",
+                resume: None,
+                warning: warning(3, HIBERNATE_WARNING),
+            })
+        );
+        assert_eq!(
+            Manager::sleep_timeout(ON_BATTERY, Ac::Nothing, 0, Battery::Hibernate, 1200),
+            Some(SleepTimeout {
+                timeout: 1200,
+                action: "systemctl hibernate",
+                resume: None,
+                warning: warning(600, HIBERNATE_WARNING),
+            })
+        );
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Logout, 6, Battery::Suspend, 8),
+            Some(logout(6))
+        );
+        assert_eq!(
+            Manager::sleep_timeout(ON_BATTERY, Ac::Logout, 6, Battery::Suspend, 8),
+            Some(suspend(8))
+        );
+        // Never sooner than a second.
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Suspend, 1, Battery::Nothing, 0)
+                .and_then(|s| s.warning)
+                .map(|w| w.delay),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn blank_shutdown_and_interactive_do_not_warn() {
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Blank, 60, Battery::Nothing, 0),
+            Some(blank(60))
+        );
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Shutdown, 60, Battery::Nothing, 0),
+            Some(SleepTimeout {
+                timeout: 60,
+                action: "poweroff",
+                resume: None,
+                warning: None,
+            })
+        );
+        let interactive = Some(SleepTimeout {
+            timeout: 60,
+            action: ASK_TO_POWER_OFF,
+            resume: None,
+            warning: None,
+        });
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Interactive, 60, Battery::Nothing, 0),
+            interactive
+        );
+        assert_eq!(
+            Manager::sleep_timeout(ON_BATTERY, Ac::Nothing, 0, Battery::Interactive, 60),
+            interactive
+        );
+        assert_eq!(
+            Manager::sleep_timeout(ON_AC, Ac::Interactive, 0, Battery::Nothing, 0),
+            None
+        );
+    }
+
+    /// The swayidle commands as (timeout, command, resume command).
+    /// The sleep swayidle always ends with a lock hook that does nothing:
+    /// without a logind command, swayidle does not follow logind's idle
+    /// lock at all.
+    fn timeouts(commands: &[Vec<String>]) -> Vec<(u32, String, String)> {
+        let (hook, commands) = commands.split_last().unwrap();
+        assert_eq!(hook, &["lock", ":"]);
+        commands
+            .iter()
+            .map(|c| {
+                assert_eq!(c.len(), 5, "{c:?}");
+                assert_eq!((c[0].as_str(), c[3].as_str()), ("timeout", "resume"));
+                (c[1].parse().unwrap(), c[2].clone(), c[4].clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_sleep_swayidle_warns_first_then_runs_the_guarded_action() {
+        let sleep = suspend(20);
+        let commands = Manager::get_sleep_swayidle_commands(Some(&sleep), "WARN", "CLOSE");
+        let armed = timeouts(&commands);
+        assert_eq!(armed.len(), 2);
+        let (warn_at, warn, close) = &armed[0];
+        assert_eq!(*warn_at, 10);
+        assert_eq!(
+            *warn,
+            format!(
+                "touch {WARNING_DUE_MARK}; {}",
+                guarded_warning_cmd(&sleep, "WARN")
+            )
+        );
+        assert_eq!(*close, format!("rm -f {WARNING_DUE_MARK}; CLOSE"));
+        let (action_at, action, resume) = &armed[1];
+        assert_eq!(*action_at, 20);
+        assert_eq!(
+            *action,
+            format!(
+                "touch {SLEEP_DUE_MARK}; {}",
+                guarded_sleep_cmd("systemctl suspend")
+            )
+        );
+        assert_eq!(*resume, format!("rm -f {SLEEP_DUE_MARK}"));
+        // The warning passes the action's own tests (but the hold, which
+        // it has with its own lead), so that it never goes up for an
+        // action held back.
+        let warn = guarded_warning_cmd(&sleep, "WARN");
+        for test in [
+            SESSION_IN_FOREGROUND,
+            IDLE_NOT_INHIBITED,
+            SUSPEND_NOT_INHIBITED,
+        ] {
+            assert!(warn.contains(test), "{warn}");
+        }
+        assert!(!warn.contains(SLEEP_NOT_HELD), "{warn}");
+        assert!(warn.contains("+ 10))"), "{warn}");
+        assert!(guarded_warning_cmd(&logout(7), "WARN").contains(LOGOUT_NOT_INHIBITED));
+        assert!(guarded_warning_cmd(&logout(7), "WARN").contains("+ 4))"));
+        // The daemon's own count from an inhibitor's drop leaves the hold
+        // out of the action.
+        assert_eq!(
+            sleep_from_cmd(&sleep),
+            format!(
+                "if {SESSION_IN_FOREGROUND} && {IDLE_NOT_INHIBITED} && {SUSPEND_NOT_INHIBITED}; \
+                 then systemctl suspend; fi"
+            )
+        );
+
+        // An action without a warning: just the action and its resume.
+        let commands = Manager::get_sleep_swayidle_commands(Some(&blank(30)), "WARN", "CLOSE");
+        let armed = timeouts(&commands);
+        assert_eq!(armed.len(), 1);
+        assert_eq!(armed[0].0, 30);
+        assert_eq!(armed[0].2, format!("rm -f {SLEEP_DUE_MARK}; {DISPLAY_ON}"));
+        assert!(!commands.concat().iter().any(|a| a.contains("WARN")));
+        // No action: no timeout at all.
+        assert!(timeouts(&Manager::get_sleep_swayidle_commands(None, "WARN", "CLOSE")).is_empty());
+    }
+
+    #[test]
+    fn the_warning_comes_down_only_for_what_holds_its_action_back() {
+        // InhibitedActions bits: 1 logout, 4 suspend, 8 idle
+        let cases = [
+            (8, "systemctl suspend", true),
+            (8, LOGOUT, true),
+            (8, DISPLAY_OFF, true),
+            (4, "systemctl suspend", true),
+            (4, "systemctl hibernate", true),
+            (4, LOGOUT, false),
+            (1, LOGOUT, true),
+            (1, "systemctl suspend", false),
+            (2 | 16, "systemctl suspend", false),
+            (2 | 16, LOGOUT, false),
+            (0, LOGOUT, false),
+        ];
+        for (actions, action, held) in cases {
+            assert_eq!(holds_back(actions, action), held, "{actions} {action}");
+        }
     }
 }
 
@@ -2100,6 +2786,10 @@ fn main() {
         lock_watch,
         lock_changes,
     ));
+
+    // Start the idle period of the sleep-inactive action over when the
+    // system resumes.
+    glib::spawn_future_local(logind::run_resume_watch(idle.clone()));
 
     // Follow the power source, as gnome-settings-daemon does through UPower.
     glib::spawn_future_local(power_source::run(idle));
