@@ -1,0 +1,28 @@
+[Unit]
+Description=Regolith idle sleep action (swayidle, set up by regolith-powerd)
+Documentation=man:swayidle(1)
+# regolith-powerd writes the config file from the settings and starts or
+# restarts this unit; stopping or restarting powerd stops swayidle. It runs
+# the sleep-inactive action and its warning, apart from the screen's
+# timeouts (regolith-swayidle.service), so that powerd can start the
+# action's idle period over without touching the screen.
+PartOf=regolith-init-powerd.service
+After=regolith-init-powerd.service
+# Never give up on starting swayidle again.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/swayidle -w -C %t/regolith-powerd/swayidle-sleep.conf
+# Start swayidle again whenever it ends or cannot be started: after 1 s at
+# first, then longer each time, up to 30 s. A restart through powerd (new
+# settings, a new idle period) starts the count again.
+Restart=always
+RestartSec=1
+RestartSteps=5
+RestartMaxDelaySec=30
+# A restart stops swayidle only, not an action it has started.
+KillMode=process
+# On SIGTERM swayidle runs the resume commands of the timeouts that fired
+# (the warning comes down) before exiting.
+TimeoutStopSec=5
