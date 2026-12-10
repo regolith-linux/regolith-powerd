@@ -1,5 +1,8 @@
-//! swayidle, which runs the idle actions, as the systemd user unit
-//! `regolith-swayidle.service` (data/regolith-swayidle.service).
+//! swayidle, which runs the idle actions, as the systemd user units
+//! `regolith-swayidle.service` (data/regolith-swayidle.service), for the
+//! screen, and `regolith-swayidle-sleep.service`
+//! (data/regolith-swayidle-sleep.service), for the sleep-inactive action
+//! and its warning.
 //!
 //! powerd writes swayidle's commands to a config file, which the unit hands
 //! to swayidle with `-C`, and restarts the unit when the commands change.
@@ -21,12 +24,24 @@ use zbus::{dbus_proxy, zvariant::OwnedObjectPath};
 /// The systemd user unit that runs swayidle.
 pub const UNIT: &str = "regolith-swayidle.service";
 
+/// The systemd user unit that runs the swayidle of the sleep-inactive
+/// action, so that its idle period can start over on its own.
+pub const SLEEP_UNIT: &str = "regolith-swayidle-sleep.service";
+
 /// The config file the unit passes to swayidle
 /// (`%t/regolith-powerd/swayidle.conf`).
 pub fn config_path() -> PathBuf {
     glib::user_runtime_dir()
         .join("regolith-powerd")
         .join("swayidle.conf")
+}
+
+/// The config file [`SLEEP_UNIT`] passes to swayidle
+/// (`%t/regolith-powerd/swayidle-sleep.conf`).
+pub fn sleep_config_path() -> PathBuf {
+    glib::user_runtime_dir()
+        .join("regolith-powerd")
+        .join("swayidle-sleep.conf")
 }
 
 /// swayidle's config file for `commands`, each given as its words with the
@@ -72,10 +87,19 @@ trait SystemdManager {
 /// user manager. The `replace` mode also cancels a start that is waiting
 /// out its delay after swayidle failed, so new settings apply at once.
 pub async fn restart_unit() -> Result<(), Box<dyn Error>> {
+    restart(UNIT).await
+}
+
+/// [`restart_unit`] for [`SLEEP_UNIT`].
+pub async fn restart_sleep_unit() -> Result<(), Box<dyn Error>> {
+    restart(SLEEP_UNIT).await
+}
+
+async fn restart(unit: &str) -> Result<(), Box<dyn Error>> {
     let session = zbus::Connection::session().await?;
     SystemdManagerProxy::new(&session)
         .await?
-        .restart_unit(UNIT, "replace")
+        .restart_unit(unit, "replace")
         .await?;
     Ok(())
 }
@@ -85,10 +109,19 @@ pub async fn restart_unit() -> Result<(), Box<dyn Error>> {
 /// started then would only fail, or follow a sway that no longer answers.
 /// systemd stops it with SIGTERM, so it runs its pending resume commands.
 pub async fn stop_unit() -> Result<(), Box<dyn Error>> {
+    stop(UNIT).await
+}
+
+/// [`stop_unit`] for [`SLEEP_UNIT`].
+pub async fn stop_sleep_unit() -> Result<(), Box<dyn Error>> {
+    stop(SLEEP_UNIT).await
+}
+
+async fn stop(unit: &str) -> Result<(), Box<dyn Error>> {
     let session = zbus::Connection::session().await?;
     SystemdManagerProxy::new(&session)
         .await?
-        .stop_unit(UNIT, "replace")
+        .stop_unit(unit, "replace")
         .await?;
     Ok(())
 }
@@ -147,6 +180,11 @@ where
     /// swayidle.
     pub fn would_restart(&self, config: &str, restart: bool) -> bool {
         restart || self.in_force.as_deref() != Some(config)
+    }
+
+    /// Whether swayidle was last restarted with `config`.
+    pub fn in_force(&self, config: &str) -> bool {
+        self.in_force.as_deref() == Some(config)
     }
 
     /// Put `config` in force: write it and restart swayidle, unless swayidle
@@ -387,6 +425,37 @@ mod tests {
         assert!(swayidle.would_restart("a\n", true));
         assert!(swayidle.would_restart("b\n", false));
         assert_eq!(restarts.get(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_config_in_force_is_the_one_swayidle_was_last_restarted_with() {
+        let dir = test_dir("swayidle-in-force");
+        let restarts = Rc::new(Cell::new(0));
+        let fail = Rc::new(Cell::new(false));
+        let mut swayidle = Swayidle::new(dir.join("swayidle.conf"), stand_in(&restarts, &fail));
+        let context = glib::MainContext::new();
+        assert!(!swayidle.in_force("a\n"));
+        context
+            .block_on(swayidle.apply("a\n".into(), false))
+            .unwrap();
+        assert!(swayidle.in_force("a\n") && !swayidle.in_force("b\n"));
+        fail.set(true);
+        assert!(context
+            .block_on(swayidle.apply("b\n".into(), false))
+            .is_err());
+        assert!(!swayidle.in_force("a\n") && !swayidle.in_force("b\n"));
+        // Stopped, as when sway goes away: no config is in force, so the
+        // next apply starts it again whatever its config.
+        fail.set(false);
+        context
+            .block_on(swayidle.apply("a\n".into(), false))
+            .unwrap();
+        assert!(swayidle.in_force("a\n"));
+        context
+            .block_on(swayidle.stop(std::future::ready(Ok(()))))
+            .unwrap();
+        assert!(!swayidle.in_force("a\n"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
