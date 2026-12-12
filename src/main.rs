@@ -18,6 +18,7 @@ mod end_session;
 mod idle_monitor;
 mod logind;
 mod monitor_labels;
+mod power_key;
 mod power_source;
 mod profiles;
 mod screensaver;
@@ -202,8 +203,6 @@ impl Manager {
 
         // Send initial Reload
         request_reload(&send_reload_event);
-        self.power_settings.handle_power_btn_action_change()?;
-        rebind_power_button_after_reloads();
 
         let send_reload_cb = || {
             let tx_cpy = send_reload_event.clone();
@@ -222,11 +221,6 @@ impl Manager {
             .connect_sleep_inactive_battery_timeout_changed(send_reload_cb());
         self.power_settings
             .connect_sleep_inactive_battery_type_changed(send_reload_cb());
-        self.power_settings
-            .connect_power_button_action_changed(|s| {
-                s.handle_power_btn_action_change()
-                    .expect("Failed to set Power button action")
-            });
         let send_screensaver_reload_cb = || {
             let tx_cpy = send_reload_event.clone();
             move |_: &ScreensaverSettings| request_reload(&tx_cpy)
@@ -1897,96 +1891,68 @@ mod idle_tests {
     }
 }
 
-const POWER_OFF_KEY: &str = "XF86Poweroff";
-
-/// Command the power button runs for the GNOME setting `power-button-action`,
-/// or `None` when the button does nothing.
-///
-/// "Power Off" in Settings (`interactive`) asks gnome-session to power off,
-/// which shows the end-session dialog from `end_session`: the same question,
-/// 60-second countdown and list of busy apps as the X11 session's dialog.
-fn power_button_command(action: PowerButtonAction) -> Option<&'static str> {
-    use PowerButtonAction::*;
-    match action {
-        Nothing => None,
-        Suspend => Some("systemctl suspend"),
-        Hibernate => Some("systemctl hibernate"),
-        Interactive => Some("/usr/bin/gnome-session-quit --power-off"),
-    }
-}
-
-#[cfg(test)]
-mod power_button_tests {
-    use super::{power_button_command, PowerButtonAction};
-
-    #[test]
-    fn power_button_asks_through_the_end_session_dialog() {
-        assert_eq!(
-            power_button_command(PowerButtonAction::Interactive),
-            Some("/usr/bin/gnome-session-quit --power-off")
-        );
-        assert_eq!(
-            power_button_command(PowerButtonAction::Suspend),
-            Some("systemctl suspend")
-        );
-        assert_eq!(
-            power_button_command(PowerButtonAction::Hibernate),
-            Some("systemctl hibernate")
-        );
-        assert_eq!(power_button_command(PowerButtonAction::Nothing), None);
-    }
-}
-
-/// Bind the power button again after every sway reload.
+/// Bind the power button, bind it again after every sway reload, and send
+/// every press to `presses`, with the time it was made.
 ///
 /// The binding is added over sway IPC, and `swaymsg reload` (Super+Shift+C,
 /// and `regolith-look` after every look change) rebuilds the bindings from
 /// the config files, which drops it. powerd keeps logind's power key
 /// inhibitor, so the button then did nothing at all.
 ///
-/// The reload events are read in a thread of their own, as the sway IPC
-/// client blocks; the binding is set on the main context, where the
-/// settings live.
-fn rebind_power_button_after_reloads() {
+/// The sway events are read in a thread of their own, as the sway IPC
+/// client blocks; the binding is set on the main context.
+fn follow_power_button(presses: async_channel::Sender<Instant>) {
+    let bind = || {
+        if let Err(e) = power_key::bind() {
+            g_log!(glib::LogLevel::Warning, "Cannot bind the power button: {e}");
+        }
+    };
+    bind();
     let (send_reload, recv_reload) = async_channel::unbounded();
     std::thread::spawn(move || {
         let result = swayipc::Connection::new().and_then(|conn| {
-            watch_sway_reloads(conn, || {
-                let _ = send_reload.try_send(());
-            })
+            watch_sway(
+                conn,
+                || {
+                    let _ = send_reload.try_send(());
+                },
+                || {
+                    let _ = presses.try_send(Instant::now());
+                },
+            )
         });
         if let Err(e) = result {
-            g_log!(
-                glib::LogLevel::Warning,
-                "Stopped following sway reloads: {e}"
-            );
+            g_log!(glib::LogLevel::Warning, "Stopped following sway: {e}");
         }
     });
     glib::spawn_future_local(async move {
-        let power_settings = PowerSettings::new();
         while recv_reload.recv().await.is_ok() {
-            if let Err(e) = power_settings.handle_power_btn_action_change() {
-                g_log!(
-                    glib::LogLevel::Warning,
-                    "Cannot bind the power button after a sway reload: {e}"
-                );
-            }
+            bind();
         }
     });
 }
 
 /// Call `on_reload` after every sway config reload (the workspace event
-/// with change `reload`, sent once the new config is in place), until the
+/// with change `reload`, sent once the new config is in place), and
+/// `on_power_key` whenever sway runs the power key's binding, until the
 /// connection to sway ends.
-fn watch_sway_reloads(
+fn watch_sway(
     conn: swayipc::Connection,
     mut on_reload: impl FnMut(),
+    mut on_power_key: impl FnMut(),
 ) -> swayipc::Fallible<()> {
-    for event in conn.subscribe([swayipc::EventType::Workspace])? {
-        if let swayipc::Event::Workspace(workspace) = event? {
-            if workspace.change == swayipc::WorkspaceChange::Reload {
-                on_reload();
+    let events = [swayipc::EventType::Workspace, swayipc::EventType::Binding];
+    for event in conn.subscribe(events)? {
+        match event? {
+            swayipc::Event::Workspace(workspace)
+                if workspace.change == swayipc::WorkspaceChange::Reload =>
+            {
+                on_reload()
             }
+            swayipc::Event::Binding(binding) if binding.binding.command == power_key::COMMAND => {
+                on_power_key()
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1994,7 +1960,7 @@ fn watch_sway_reloads(
 
 #[cfg(test)]
 mod sway_reload_tests {
-    use super::watch_sway_reloads;
+    use super::{power_key, watch_sway};
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
@@ -2008,7 +1974,7 @@ mod sway_reload_tests {
     }
 
     #[test]
-    fn follows_sway_reloads_until_sway_goes_away() {
+    fn follows_sway_reloads_and_the_power_key_until_sway_goes_away() {
         let (client, mut server) = UnixStream::pair().unwrap();
         let fake_sway = std::thread::spawn(move || {
             let mut header = [0u8; 14];
@@ -2019,7 +1985,10 @@ mod sway_reload_tests {
             let mut payload = vec![0u8; len as usize];
             server.read_exact(&mut payload).unwrap();
             assert_eq!(kind, 2, "SUBSCRIBE");
-            assert_eq!(String::from_utf8(payload).unwrap(), r#"["workspace"]"#);
+            assert_eq!(
+                String::from_utf8(payload).unwrap(),
+                r#"["workspace","binding"]"#
+            );
             server
                 .write_all(&ipc_message(2, r#"{"success":true}"#))
                 .unwrap();
@@ -2028,28 +1997,33 @@ mod sway_reload_tests {
                 let event = format!(r#"{{"change":"{change}","current":null,"old":null}}"#);
                 server.write_all(&ipc_message(0x8000_0000, &event)).unwrap();
             }
+            // Binding events; only the power key's binding counts.
+            for command in [power_key::COMMAND, "exec foot", power_key::COMMAND] {
+                let event = format!(
+                    r#"{{"change":"run","binding":{{"command":"{command}","event_state_mask":[],"input_code":0,"symbol":"XF86PowerOff","input_type":"keyboard"}}}}"#
+                );
+                server.write_all(&ipc_message(0x8000_0005, &event)).unwrap();
+            }
             // Dropping the socket stands for sway exiting.
         });
-        let mut reloads = 0;
-        let result = watch_sway_reloads(swayipc::Connection::from(client), || reloads += 1);
+        let (mut reloads, mut presses) = (0, 0);
+        let result = watch_sway(
+            swayipc::Connection::from(client),
+            || reloads += 1,
+            || presses += 1,
+        );
         fake_sway.join().unwrap();
         assert_eq!(reloads, 2);
+        assert_eq!(presses, 2);
         assert!(result.is_err());
     }
 }
 
-impl PowerSettings {
-    // Requires settings HandlePowerKey=ignore in logind.conf
-    fn handle_power_btn_action_change(&self) -> Result<(), Box<dyn Error>> {
-        let mut sway_conn = swayipc::Connection::new()?;
-        let _ = sway_conn.run_command(format!("unbindsym {POWER_OFF_KEY}"));
-        if let Some(action) = power_button_command(self.power_button_action()) {
-            sway_conn.run_command(format!("bindsym {POWER_OFF_KEY} exec \"{action}\""))?;
-        }
-        Ok(())
-    }
-}
 fn main() {
+    // The chassis the power key follows, read from hostnamed first thing so
+    // that it is known by the first press. It is read in a thread of its own.
+    let chassis = power_key::read_chassis();
+
     // The lock screen's D-Bus interface, which gnome-flashback provides in
     // the X11 session. It runs in a thread of its own, and tells the session
     // inhibition bridge when the screen locks and unlocks.
@@ -2097,7 +2071,7 @@ fn main() {
     glib::spawn_future_local(session::run_inhibits(
         session_settings,
         idle.clone(),
-        lock_watch,
+        lock_watch.clone(),
         lock_changes,
     ));
 
@@ -2111,6 +2085,12 @@ fn main() {
     end_session::start();
 
     manager.run().expect("Failed to run");
+
+    // The power key: sway announces every press, powerd decides what it
+    // does, as gnome-settings-daemon does in the X11 session.
+    let (send_press, recv_press) = async_channel::unbounded();
+    follow_power_button(send_press);
+    glib::spawn_future_local(power_key::run(recv_press, lock_watch, chassis));
 
     // Hold the power-saver profile while the battery is low, as
     // gnome-settings-daemon's power plugin does.
