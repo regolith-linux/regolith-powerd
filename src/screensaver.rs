@@ -24,7 +24,8 @@
 //!
 //! The rest of the daemon follows the lock state through a [`LockWatch`]: a
 //! GNOME idle inhibitor only counts while the screen is unlocked (see
-//! [`crate::session`]).
+//! [`crate::session`]). The automount's autorun follows it through
+//! [`locked`] and [`lock_changes`].
 
 use glib::g_log;
 use std::fs;
@@ -32,6 +33,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -166,6 +168,33 @@ impl LockWatch {
             let _ = self.changed.try_send(());
         }
     }
+}
+
+/// Whether the screen is locked, for the rest of the daemon.
+static LOCKED: AtomicBool = AtomicBool::new(false);
+/// Who in the daemon follows the lock state.
+static LOCK_WATCHERS: Mutex<Vec<async_channel::Sender<bool>>> = Mutex::new(Vec::new());
+
+/// Whether the screen is locked. Never, while `org.gnome.ScreenSaver`
+/// is not provided.
+pub fn locked() -> bool {
+    LOCKED.load(Ordering::SeqCst)
+}
+
+/// Every change of the lock state from now on: true when the screen gets
+/// locked, false when it gets unlocked.
+pub fn lock_changes() -> async_channel::Receiver<bool> {
+    let (send, receive) = async_channel::unbounded();
+    LOCK_WATCHERS.lock().unwrap().push(send);
+    receive
+}
+
+fn publish(locked: bool) {
+    LOCKED.store(locked, Ordering::SeqCst);
+    LOCK_WATCHERS
+        .lock()
+        .unwrap()
+        .retain(|watcher| watcher.try_send(locked).is_ok());
 }
 
 struct ScreenSaver {
@@ -358,6 +387,9 @@ fn serve_watched(
             let changed = since.is_some() != locked;
             if changed {
                 *since = locked.then(Instant::now);
+                // Under the same lock: once GetActive answers, the rest of
+                // the daemon knows too.
+                publish(locked);
             }
             // Before GetActive can answer with the new state, so that what
             // follows a lock (a stay-awake request, say) finds it recorded.
