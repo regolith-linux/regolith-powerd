@@ -23,7 +23,7 @@ pub trait Logind {
 /// Keep an inhibitor fd out of the programs this daemon starts (the idle
 /// commands it runs itself, the prompts). A copy there would hold the lock
 /// after the daemon released it, or after the daemon exited.
-fn close_on_exec(fd: OwnedFd) -> OwnedFd {
+pub fn close_on_exec(fd: OwnedFd) -> OwnedFd {
     let raw = fd.as_raw_fd();
     // SAFETY: fcntl(2) on an fd this function owns; F_GETFD/F_SETFD only
     // read and set its flags.
