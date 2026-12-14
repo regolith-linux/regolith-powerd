@@ -18,15 +18,15 @@ BuildRequires:  pkgconfig(glib-2.0)
 BuildRequires:  dbus-daemon
 %{?systemd_requires}
 
+Requires:       glib2
 Requires:       swayidle
 Requires:       (sway or sway-regolith)
-Requires:       brightnessctl
-Requires:       bc
 Requires:       gnome-session
 Requires:       trawldb
 Requires:       systemd
 Requires:       playerctl
 Requires:       gsettings-desktop-schemas
+Requires:       brightnessctl
 Requires:       gnome-settings-daemon
 Requires:       trawlcat
 Recommends:     gvfs
@@ -79,5 +79,5 @@ rm -f %{_localstatedir}/lib/rpm-state/regolith-powerd-user-preset.old
 %files -f regolith-powerd.files
 
 %changelog
-* Tue Dec 08 2026 Joseph Moon <joemoonmeta@meta.com> - 0.10.0-1
+* Mon Dec 14 2026 Joseph Moon <joemoonmeta@meta.com> - 0.10.0-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
