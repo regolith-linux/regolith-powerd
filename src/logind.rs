@@ -1,4 +1,5 @@
-//! systemd-logind inhibitor locks taken by this daemon.
+//! systemd-logind inhibitor locks taken by this daemon, and the manager
+//! calls the power key makes.
 
 use std::os::fd::AsRawFd;
 use zbus::zvariant::OwnedFd;
@@ -15,15 +16,18 @@ pub trait Logind {
     #[allow(non_snake_case)]
     fn Inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> zbus::Result<OwnedFd>;
 
+    fn can_suspend(&self) -> zbus::Result<String>;
+
+    fn can_hibernate(&self) -> zbus::Result<String>;
+
     /// Sent before the system sleeps (`start` true) and once it has resumed.
     #[dbus_proxy(signal)]
     fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
 }
 
-/// Keep an inhibitor fd out of the programs this daemon starts (swayidle,
-/// which is started again whenever the idle settings change, and the
-/// commands it runs). A copy there would hold the lock after the daemon released it, or
-/// after the daemon exited.
+/// Keep an inhibitor fd out of the programs this daemon starts (the idle
+/// commands it runs itself, the prompts). A copy there would hold the lock
+/// after the daemon released it, or after the daemon exited.
 fn close_on_exec(fd: OwnedFd) -> OwnedFd {
     let raw = fd.as_raw_fd();
     // SAFETY: fcntl(2) on an fd this function owns; F_GETFD/F_SETFD only

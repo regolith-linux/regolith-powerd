@@ -119,13 +119,19 @@ pub struct LockWatch {
 }
 
 impl LockWatch {
-    /// A watch that starts from whether a lock screen of this user runs right
-    /// now, so that a daemon started on a locked screen knows it from the
-    /// start (counting the lock from then), and the receiving end of its
-    /// change wake-ups.
+    /// A watch that starts from whether a lock screen of this session (see
+    /// [`find_lockers`]) runs right now, so that a daemon started on a locked
+    /// screen knows it from the start (counting the lock from then), and the
+    /// receiving end of its change wake-ups.
     pub fn new() -> (Self, async_channel::Receiver<()>) {
         let config = Config::default();
-        let locked = !find_lockers(&config.proc_root, current_uid(), &config.lockers).is_empty();
+        let locked = !find_lockers(
+            &config.proc_root,
+            current_uid(),
+            config.display.as_deref(),
+            &config.lockers,
+        )
+        .is_empty();
         let (changed, changes) = async_channel::bounded(1);
         let watch = Self {
             since: Arc::new(Mutex::new(locked.then(Instant::now))),
