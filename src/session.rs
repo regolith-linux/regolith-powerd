@@ -11,7 +11,7 @@
 //! it would hold off idleness for the active session too. swayidle's own
 //! commands skip what an idle inhibitor holds off while locked (the usual
 //! dim, blank and lock, and the sleep-inactive action), and everything
-//! while inactive (see `Manager::get_swayidle_args`). In the X11 session
+//! while inactive (see `swayidle_commands`). In the X11 session
 //! the idle monitor stops counting idle time while an idle inhibitor is
 //! held, so its sleep-inactive action never runs then, locked or not; when
 //! the inhibitor goes away on a locked screen, that action counts from
