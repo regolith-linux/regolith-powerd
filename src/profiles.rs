@@ -640,12 +640,17 @@ mod tests {
                 expect_holds(&holds, 1, "setting on").await;
 
                 // power-profiles-daemon restarts: the hold is taken again.
+                // Dropping a connection releases its name only once the bus
+                // sees the socket close, so release it first: claiming it
+                // again could otherwise fail with NameTaken.
+                ppd.release_name(PPD).await.unwrap();
                 drop(ppd);
                 holds.lock().unwrap().live.clear();
                 let _ppd = start_ppd(&address, &holds).await;
                 expect_holds(&holds, 1, "after a power-profiles-daemon restart").await;
 
                 // UPower restarts with the battery still low: still one hold.
+                upower.release_name(UPOWER).await.unwrap();
                 drop(upower);
                 glib::timeout_future(Duration::from_millis(300)).await;
                 let _upower = start_upower(&address, 3).await;
