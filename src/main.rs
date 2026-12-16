@@ -13,6 +13,7 @@ use std::{
 };
 use zbus::export::futures_util::future;
 
+mod backlight;
 mod battery;
 mod brightness;
 mod end_session;

@@ -21,15 +21,15 @@
 //!   proportionally, from a reference pair (brightness, light level) taken
 //!   when the period starts and whenever someone else changes the brightness.
 //!
-//! The backlight is read and written through `light`, as the idle dim and the
-//! brightness keys of the session do. A brightness that differs from what
-//! this daemon last set counts as a change made by someone else.
+//! The backlight is read from sysfs and set through logind (see
+//! [`crate::backlight`]). A brightness that differs from what this daemon
+//! last set counts as a change made by someone else.
 
+use crate::backlight::Backlight;
 use crate::PowerSettings;
 use glib::g_log;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -46,8 +46,6 @@ const PATH: &str = "/org/gnome/Shell/Brightness";
 const SENSOR_NAME: &str = "net.hadess.SensorProxy";
 const SENSOR_PATH: &str = "/net/hadess/SensorProxy";
 const SENSOR_IFACE: &str = "net.hadess.SensorProxy";
-
-const BACKLIGHT_CLASS: &str = "/sys/class/backlight";
 
 /// How often the backlight, the outputs and the settings are looked at.
 const POLL: Duration = Duration::from_secs(1);
@@ -100,39 +98,6 @@ fn ramp_values(from: f64, to: f64) -> Vec<f64> {
     (1..=steps)
         .map(|i| from + (to - from) * f64::from(i) / f64::from(steps))
         .collect()
-}
-
-fn backlight_present() -> bool {
-    std::fs::read_dir(BACKLIGHT_CLASS)
-        .map(|mut entries| entries.any(|e| e.is_ok()))
-        .unwrap_or(false)
-}
-
-/// The brightness in percent, as `light` reports it.
-fn read_brightness() -> Option<f64> {
-    let output = Command::new("light")
-        .arg("-G")
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
-}
-
-fn write_brightness(value: f64) {
-    let value = value.clamp(1.0, 100.0);
-    match Command::new("light")
-        .arg("-S")
-        .arg(format!("{value:.2}"))
-        .stdout(Stdio::null())
-        .status()
-    {
-        Ok(status) if status.success() => {}
-        Ok(status) => g_log!(glib::LogLevel::Warning, "light -S {value:.2}: {status}"),
-        Err(e) => g_log!(glib::LogLevel::Warning, "Cannot run light: {e}"),
-    }
 }
 
 /// What a D-Bus caller asked for.
@@ -232,6 +197,7 @@ impl Conditions {
 
 struct State {
     session: Connection,
+    backlight: Backlight,
     has_control_flag: Arc<AtomicBool>,
     settings: PowerSettings,
     system: Option<Connection>,
@@ -357,7 +323,11 @@ impl State {
         self.dimmed = false;
         self.external = None;
         self.ramp = None;
-        self.known = if has_control { read_brightness() } else { None };
+        self.known = if has_control {
+            self.backlight.read()
+        } else {
+            None
+        };
         if let Some(known) = self.known {
             self.natural = known;
         }
@@ -393,14 +363,14 @@ impl State {
     /// Whether a change made by someone else matters now: it ends dimming
     /// and an external target, stops a ramp and re-anchors automatic
     /// brightness. Otherwise the brightness is only read once one of them
-    /// starts, so that `light` doesn't run every second for nothing.
+    /// starts.
     fn tracking(&self) -> bool {
         self.dimmed || self.external.is_some() || self.claimed || self.ramp.is_some()
     }
 
     fn poll(&mut self) {
         self.connect_system();
-        self.set_has_control(backlight_present());
+        self.set_has_control(self.backlight.present());
         if self.auto_possible() {
             self.poll_outputs();
         } else {
@@ -419,7 +389,7 @@ impl State {
         if !self.has_control {
             return None;
         }
-        let current = read_brightness()?;
+        let current = self.backlight.read()?;
         let Some(known) = self.known else {
             self.known = Some(current);
             return Some(current);
@@ -446,8 +416,8 @@ impl State {
 
     fn set_now(&mut self, value: f64) {
         self.ramp = None;
-        write_brightness(value);
-        self.known = read_brightness().or(Some(value));
+        self.backlight.write(value.clamp(1.0, 100.0));
+        self.known = self.backlight.read().or(Some(value));
     }
 
     fn start_ramp(&mut self, to: f64) {
@@ -477,10 +447,10 @@ impl State {
         ramp.next += 1;
         ramp.due = Instant::now() + RAMP_STEP;
         let last = ramp.next == ramp.values.len();
-        write_brightness(value);
+        self.backlight.write(value.clamp(1.0, 100.0));
         if last {
             self.ramp = None;
-            self.known = read_brightness().or(Some(value));
+            self.known = self.backlight.read().or(Some(value));
         } else {
             self.known = Some(value);
         }
@@ -791,7 +761,8 @@ fn watch_sensor(system: &Connection, events: mpsc::Sender<Event>) -> zbus::Resul
 
 fn serve() -> zbus::Result<()> {
     let (events, receiver) = mpsc::channel();
-    let has_control = backlight_present();
+    let backlight = Backlight::new();
+    let has_control = backlight.present();
     let has_control_flag = Arc::new(AtomicBool::new(has_control));
     let session = ConnectionBuilder::session()?
         .serve_at(
@@ -814,9 +785,10 @@ fn serve() -> zbus::Result<()> {
             let settings_changed = Rc::new(Cell::new(false));
             let flag = settings_changed.clone();
             settings.connect_ambient_enabled_changed(move |_| flag.set(true));
-            let known = if has_control { read_brightness() } else { None };
+            let known = if has_control { backlight.read() } else { None };
             let state = State {
                 session,
+                backlight,
                 has_control_flag,
                 settings,
                 system: None,
