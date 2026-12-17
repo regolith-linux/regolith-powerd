@@ -835,6 +835,28 @@ mod tests {
         zbus::block_on(ConnectionBuilder::address(address).unwrap().build()).unwrap()
     }
 
+    /// Marks a connection whose object server is already answering.
+    struct Serving;
+
+    #[dbus_interface(name = "org.regolith.Test.Serving")]
+    impl Serving {}
+
+    /// A connection for an agent to run on. zbus starts a connection's object
+    /// server on first use, and a call that reaches the connection before the
+    /// server has subscribed to method calls is never answered, so a client
+    /// polling for the agent object could block for good. Serving something
+    /// from the builder makes `build` return only once the server answers.
+    fn connect_agent(address: &str) -> Connection {
+        zbus::block_on(
+            ConnectionBuilder::address(address)
+                .unwrap()
+                .serve_at("/org/regolith/Test", Serving)
+                .unwrap()
+                .build(),
+        )
+        .unwrap()
+    }
+
     /// A GeoClue stand-in owning its name on the bus at `address`.
     fn geoclue(address: &str, agents: &Arc<Mutex<Vec<(String, String)>>>) -> Connection {
         let manager = FakeManager {
@@ -899,7 +921,7 @@ mod tests {
 
         // The agent starts before GeoClue: it registers once GeoClue comes,
         // and again with the next GeoClue after a restart.
-        let system = connect(&address);
+        let system = connect_agent(&address);
         let name = system.unique_name().unwrap().to_string();
         let max_level = Arc::new(AtomicU32::new(8));
         agent(&system, &max_level);
@@ -928,7 +950,7 @@ mod tests {
         registered(&[(&name, AGENT_ID), (&name, AGENT_ID)]);
 
         // An agent started while GeoClue runs registers at once.
-        let late = connect(&address);
+        let late = connect_agent(&address);
         let late_name = late.unique_name().unwrap().to_string();
         agent(&late, &Arc::new(AtomicU32::new(0)));
         registered(&[(&name, AGENT_ID), (&name, AGENT_ID), (&late_name, AGENT_ID)]);
