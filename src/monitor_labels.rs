@@ -22,17 +22,30 @@
 //! slow displayd cannot hold up the end-session dialog. If several are
 //! waiting, only the last is made: each one replaces what the previous one
 //! showed.
+//!
+//! The same interface carries GNOME Shell's key grabs, `GrabAccelerator(s)`,
+//! `UngrabAccelerator(s)` and the `AcceleratorActivated` and
+//! `AcceleratorDeactivated` signals; see `accelerators`.
 
+// The key grab methods take GNOME Shell's argument names (`modeFlags`,
+// `grabFlags`), which introspection shows; the interface code zbus generates
+// from them is in this module.
+#![allow(non_snake_case)]
+
+use crate::accelerators::{self, Accelerators, Edge, Signal};
 use glib::g_log;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use zbus::export::futures_util::StreamExt;
+use zbus::export::futures_util::{FutureExt, StreamExt};
 use zbus::fdo;
-use zbus::names::BusName;
-use zbus::zvariant::OwnedValue;
-use zbus::{dbus_interface, CacheProperties, Connection, MessageHeader, MethodFlags, ProxyBuilder};
+use zbus::names::{BusName, UniqueName};
+use zbus::zvariant::{OwnedValue, Value};
+use zbus::{
+    dbus_interface, CacheProperties, Connection, MessageHeader, MethodFlags, ProxyBuilder,
+    SignalContext,
+};
 
 const PATH: &str = "/org/gnome/Shell";
 
@@ -64,10 +77,93 @@ struct Clients {
 struct ShellLabels {
     clients: Arc<Mutex<Clients>>,
     requests: Arc<Mutex<Sender<Request>>>,
+    accelerators: Accelerators,
 }
 
 #[dbus_interface(name = "org.gnome.Shell")]
 impl ShellLabels {
+    // The key grab methods return one-element tuples: zbus names out
+    // arguments (`out_args`) only for tuples, and GNOME Shell's interface
+    // names them.
+
+    /// Grab the key combination `accelerator` for the caller: the action id
+    /// its signals carry, or 0 if it cannot be grabbed. `modeFlags` says
+    /// when it is signalled; `grabFlags` has no meaning here.
+    #[dbus_interface(out_args("action"))]
+    async fn grab_accelerator(
+        &self,
+        #[zbus(header)] header: MessageHeader<'_>,
+        #[zbus(connection)] connection: &Connection,
+        accelerator: String,
+        modeFlags: u32,
+        grabFlags: u32,
+    ) -> fdo::Result<(u32,)> {
+        let _ = grabFlags;
+        let actions = self
+            .grab(&header, connection, vec![(accelerator, modeFlags)])
+            .await?;
+        Ok((actions.first().copied().unwrap_or(0),))
+    }
+
+    /// Grab each of `accelerators` (accelerator, mode flags, grab flags) in
+    /// order: one action id for each, 0 for those that cannot be grabbed.
+    #[dbus_interface(out_args("actions"))]
+    async fn grab_accelerators(
+        &self,
+        #[zbus(header)] header: MessageHeader<'_>,
+        #[zbus(connection)] connection: &Connection,
+        accelerators: Vec<(String, u32, u32)>,
+    ) -> fdo::Result<(Vec<u32>,)> {
+        let accelerators = accelerators
+            .into_iter()
+            .map(|(accelerator, modes, _)| (accelerator, modes))
+            .collect();
+        Ok((self.grab(&header, connection, accelerators).await?,))
+    }
+
+    /// Give back the caller's grab `action`: false if it is not one.
+    #[dbus_interface(out_args("success"))]
+    async fn ungrab_accelerator(
+        &self,
+        #[zbus(header)] header: MessageHeader<'_>,
+        #[zbus(connection)] connection: &Connection,
+        action: u32,
+    ) -> fdo::Result<(bool,)> {
+        let client = authorize(&header, connection).await?;
+        let done = self.accelerators.ungrab(&client, vec![action]).await;
+        Ok((done.iter().all(|&d| d),))
+    }
+
+    /// Give back each of the caller's grabs `actions`: false if any of them
+    /// is not one. The others are given back all the same.
+    #[dbus_interface(out_args("success"))]
+    async fn ungrab_accelerators(
+        &self,
+        #[zbus(header)] header: MessageHeader<'_>,
+        #[zbus(connection)] connection: &Connection,
+        actions: Vec<u32>,
+    ) -> fdo::Result<(bool,)> {
+        let client = authorize(&header, connection).await?;
+        let done = self.accelerators.ungrab(&client, actions).await;
+        Ok((done.iter().all(|&d| d),))
+    }
+
+    /// A grabbed combination was pressed. Sent to the grabbing client only.
+    #[dbus_interface(signal)]
+    async fn accelerator_activated(
+        ctxt: &SignalContext<'_>,
+        action: u32,
+        parameters: HashMap<&str, Value<'_>>,
+    ) -> zbus::Result<()>;
+
+    /// A grabbed combination was released. Sent to the grabbing client only.
+    #[dbus_interface(signal)]
+    async fn accelerator_deactivated(
+        ctxt: &SignalContext<'_>,
+        action: u32,
+        parameters: HashMap<&str, Value<'_>>,
+    ) -> zbus::Result<()>;
+
     /// Show the labels `params` asks for. Ignored while another client's
     /// labels are shown.
     async fn show_monitor_labels(
@@ -120,10 +216,112 @@ impl ShellLabels {
     fn request(&self, request: Request) {
         let _ = self.requests.lock().unwrap().send(request);
     }
+
+    /// Grab `accelerators` (accelerator, mode flags) for the caller.
+    async fn grab(
+        &self,
+        header: &MessageHeader<'_>,
+        connection: &Connection,
+        accelerators: Vec<(String, u32)>,
+    ) -> fdo::Result<Vec<u32>> {
+        let client = authorize(header, connection).await?;
+        let actions = self.accelerators.grab(&client, accelerators).await;
+        // The departures are followed from the start (see `serve`), but the
+        // caller may have left before its grabs were made.
+        if actions.iter().any(|&a| a != 0) {
+            let gone = match (
+                fdo::DBusProxy::new(connection).await,
+                BusName::try_from(client.as_str()),
+            ) {
+                (Ok(dbus), Ok(name)) => !dbus.name_has_owner(name).await.unwrap_or(true),
+                _ => false,
+            };
+            if gone {
+                self.accelerators.client_gone(&client);
+            }
+        }
+        Ok(actions)
+    }
 }
 
 fn sender(header: &MessageHeader<'_>) -> Option<String> {
     header.sender().ok().flatten().map(|s| s.to_string())
+}
+
+/// The caller of a key grab method, if it may grab keys: it has to own one
+/// of [`accelerators::ALLOWED_CALLERS`], as in GNOME Shell.
+async fn authorize(header: &MessageHeader<'_>, connection: &Connection) -> fdo::Result<String> {
+    let denied =
+        || fdo::Error::AccessDenied("Only the GNOME portal and Settings may grab keys".into());
+    let client = sender(header).ok_or_else(denied)?;
+    let dbus = fdo::DBusProxy::new(connection).await?;
+    for name in accelerators::ALLOWED_CALLERS {
+        let Ok(name) = BusName::try_from(name) else {
+            continue;
+        };
+        if let Ok(owner) = dbus.get_name_owner(name).await {
+            if owner.as_str() == client {
+                return Ok(client);
+            }
+        }
+    }
+    Err(denied())
+}
+
+/// End the key grabs of every client that leaves the bus.
+async fn follow_departures(connection: Connection, accelerators: Accelerators) {
+    let changes = async {
+        let dbus = fdo::DBusProxy::new(&connection).await?;
+        dbus.receive_name_owner_changed().await
+    };
+    let mut changes = match changes.await {
+        Ok(changes) => changes,
+        Err(e) => {
+            g_log!(
+                glib::LogLevel::Warning,
+                "Key grabs outlive their clients: cannot follow them: {e}"
+            );
+            return;
+        }
+    };
+    while let Some(change) = changes.next().await {
+        let Ok(args) = change.args() else {
+            continue;
+        };
+        if args.new_owner().is_none() {
+            if let BusName::Unique(client) = args.name() {
+                accelerators.client_gone(client.as_str());
+            }
+        }
+    }
+}
+
+/// Send a key grab's signal to its client only.
+fn emit(connection: &Connection, signal: &Signal) {
+    let sent = (|| -> zbus::Result<()> {
+        let client = UniqueName::try_from(signal.client.as_str())?;
+        let ctxt = SignalContext::new(connection, PATH)?.set_destination(client.into());
+        let parameters = HashMap::from([
+            ("timestamp", Value::U32(signal.timestamp)),
+            ("action-mode", Value::U32(signal.action_mode)),
+        ]);
+        zbus::block_on(match signal.edge {
+            Edge::Activated => {
+                ShellLabels::accelerator_activated(&ctxt, signal.action, parameters).boxed_local()
+            }
+            Edge::Deactivated => {
+                ShellLabels::accelerator_deactivated(&ctxt, signal.action, parameters).boxed_local()
+            }
+        })
+    })();
+    if let Err(e) = sent {
+        g_log!(
+            glib::LogLevel::Warning,
+            "Cannot signal key grab {} to {}: {e}",
+            signal.action,
+            signal.client
+        );
+    }
 }
 
 /// Hide the labels when `client` leaves the bus, if they are still its.
@@ -221,15 +419,27 @@ fn forward(connection: Connection, requests: Receiver<Request>) {
     }
 }
 
-/// Answer the Displays panel's monitor label requests at `/org/gnome/Shell`
-/// of `connection`, which owns, or is about to own, `org.gnome.Shell`.
+/// Answer the Displays panel's monitor label requests, and the key grabs, at
+/// `/org/gnome/Shell` of `connection`, which owns, or is about to own,
+/// `org.gnome.Shell`.
 pub fn serve(connection: &Connection) -> zbus::Result<()> {
     let (send, receive) = mpsc::channel();
+    let accelerators = Accelerators::shared();
     let labels = ShellLabels {
         clients: Arc::default(),
         requests: Arc::new(Mutex::new(send)),
+        accelerators: accelerators.clone(),
     };
     zbus::block_on(connection.object_server().at(PATH, labels))?;
+    let signals = connection.clone();
+    accelerators.set_emit(Box::new(move |signal| emit(&signals, signal)));
+    connection
+        .executor()
+        .spawn(
+            follow_departures(connection.clone(), accelerators),
+            "key grab clients",
+        )
+        .detach();
     let connection = connection.clone();
     thread::Builder::new()
         .name("monitor-labels".into())

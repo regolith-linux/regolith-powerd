@@ -12,10 +12,11 @@
 //! and the next end-session request carried out the stalled one instead of
 //! its own.
 //!
-//! This module owns `org.gnome.Shell` to receive those calls. The only other
-//! thing served under that name is the Displays panel's monitor labels (see
-//! `monitor_labels`). It asks with a swaynag bar, the same kind of prompt
-//! that the session's logout, reboot and shutdown keybindings show:
+//! This module owns `org.gnome.Shell` to receive those calls. The other
+//! things served under that name are the Displays panel's monitor labels
+//! and the key grabs (see `monitor_labels` and `accelerators`). It asks with
+//! a swaynag bar, the same kind of prompt that the session's logout, reboot
+//! and shutdown keybindings show:
 //!
 //! - the button confirms, and closing the bar cancels;
 //! - when swaynag supports it (`--keyboard-focus`), the bar takes the
