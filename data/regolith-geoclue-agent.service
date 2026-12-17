@@ -1,0 +1,21 @@
+[Unit]
+Description=Regolith GeoClue location agent
+# GeoClue serves a user only while a location agent of that user is
+# registered; in GNOME that is GNOME Shell. The package enables this unit
+# for all users, so one user turns it off with
+# "systemctl --user mask --now regolith-geoclue-agent" ("disable" in user
+# scope leaves the global link in place), and an administrator for everyone
+# with "systemctl --global disable regolith-geoclue-agent".
+PartOf=graphical-session.target
+Wants=gnome-session.target
+After=gnome-session.target
+StartLimitIntervalSec=10
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/regolith-geoclue-agent
+Restart=on-failure
+
+[Install]
+WantedBy=regolith-wayland.target

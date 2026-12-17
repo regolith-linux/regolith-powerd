@@ -20,7 +20,6 @@ mod devices;
 mod end_session;
 mod idle_monitor;
 mod keyboard;
-mod location;
 mod logind;
 mod monitor_labels;
 mod power_key;
@@ -2012,10 +2011,6 @@ fn main() {
     // X11 session. It follows sway's idle notifications in threads of its
     // own.
     idle_monitor::start();
-
-    // The location agent that GeoClue waits for before it serves this user,
-    // which GNOME Shell is in GNOME. It runs in a thread of its own.
-    location::start();
 
     // The screen-brightness interface and automatic brightness, which GNOME
     // Shell (gnome-flashback in the X11 session) and gnome-settings-daemon

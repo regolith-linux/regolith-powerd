@@ -25,10 +25,11 @@
 //!   asked through a notification with two actions. Requests for the same
 //!   application share its notification; an unanswered one is closed after
 //!   [`PROMPT_TIMEOUT`]. Without a permission store the answers are kept in
-//!   memory for the daemon's lifetime.
+//!   memory for the agent's lifetime.
 //!
-//! It runs in a thread of its own, with its own main context, so nothing it
-//! waits for delays the daemon's other services.
+//! It runs as a program of its own, `regolith-geoclue-agent`, which the sway
+//! session starts through its own user unit, so it can be turned off without
+//! touching regolith-powerd.
 
 use gio::prelude::*;
 use glib::g_log;
@@ -38,7 +39,6 @@ use std::future::Future;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zbus::export::futures_util::future::{self, Either};
 use zbus::export::futures_util::StreamExt;
@@ -56,7 +56,7 @@ const MANAGER_INTERFACE: &str = "org.freedesktop.GeoClue2.Manager";
 const AGENT_PATH: &str = "/org/freedesktop/GeoClue2/Agent";
 
 /// The agent id GNOME Shell registers with. GeoClue only accepts the ids its
-/// configuration lists, and this daemon stands in for GNOME Shell.
+/// configuration lists, and this agent stands in for GNOME Shell.
 const AGENT_ID: &str = "gnome-shell";
 
 const SCHEMA: &str = "org.gnome.system.location";
@@ -77,7 +77,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 const NOTIFICATIONS_INTERFACE: &str = "org.freedesktop.Notifications";
 const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
-const APP_NAME: &str = "regolith-powerd";
+const APP_NAME: &str = "regolith-geoclue-agent";
 const ICON: &str = "find-location-symbolic";
 const ALLOW: &str = "allow";
 const DENY: &str = "deny";
@@ -636,7 +636,9 @@ impl State {
     }
 }
 
-async fn run() -> zbus::Result<()> {
+/// Be the session's location agent until the system bus connection ends. It
+/// runs on the thread-default main context.
+pub async fn run() -> zbus::Result<()> {
     let system = Connection::system().await?;
     let session = match Connection::session().await {
         Ok(session) => Some(session),
@@ -743,43 +745,13 @@ async fn serve(
     Ok(())
 }
 
-/// Be the session's location agent for the lifetime of the daemon, from a
-/// thread of its own.
-pub fn start() {
-    let spawned = thread::Builder::new().name("location".into()).spawn(|| {
-        let context = glib::MainContext::new();
-        let main_loop = glib::MainLoop::new(Some(&context), false);
-        let result = context.with_thread_default(|| {
-            let quit = main_loop.clone();
-            glib::MainContext::ref_thread_default().spawn_local(async move {
-                if let Err(e) = run().await {
-                    g_log!(
-                        glib::LogLevel::Warning,
-                        "The location agent is unavailable: {e}"
-                    );
-                }
-                quit.quit();
-            });
-            main_loop.run();
-        });
-        if let Err(e) = result {
-            g_log!(
-                glib::LogLevel::Warning,
-                "The location agent is unavailable: {e}"
-            );
-        }
-    });
-    if let Err(e) = spawned {
-        g_log!(
-            glib::LogLevel::Warning,
-            "The location agent is unavailable: {e}"
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::thread;
+    use std::time::Instant;
 
     #[test]
     fn limit_follows_the_settings() {
@@ -809,9 +781,39 @@ mod tests {
         assert_eq!(level_from_name("SOMEWHERE"), 0);
     }
 
-    use crate::end_session::tests::{private_bus, wait_until};
     use std::sync::Mutex;
     use zbus::ConnectionBuilder;
+
+    /// A private bus daemon, stopped when dropped.
+    struct Bus(Child);
+
+    impl Drop for Bus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn private_bus() -> (Bus, String) {
+        let mut child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("dbus-daemon is needed to run this test");
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        (Bus(child), address.trim().to_string())
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     /// A stand-in for GeoClue's manager: records who registered which agent.
     struct FakeManager {
@@ -850,7 +852,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Run the agent on `system`, as `start` does, in a thread of its own.
+    /// Run the agent on `system`, as `run` does, in a thread of its own.
     fn agent(system: &Connection, max_level: &Arc<AtomicU32>) {
         let system = system.clone();
         let max_level = max_level.clone();
@@ -917,6 +919,10 @@ mod tests {
         wait_until("the agent object", || get_limit().is_ok());
         let first = geoclue(&address, &agents);
         registered(&[(&name, AGENT_ID)]);
+        // Dropping a connection releases its name only once the bus sees the
+        // socket close, so release it first: claiming it again could
+        // otherwise fail with NameTaken.
+        zbus::block_on(first.release_name(GEOCLUE)).unwrap();
         drop(first);
         let geoclue = geoclue(&address, &agents);
         registered(&[(&name, AGENT_ID), (&name, AGENT_ID)]);
