@@ -13,15 +13,22 @@
 //! directly. This module follows it instead:
 //!
 //! - The screen counts as locked while a known lock screen process of this
-//!   user runs. `ActiveChanged` is emitted and logind's `LockedHint` set on
-//!   every change, however the lock screen was started.
+//!   user runs on this session's Wayland display. `ActiveChanged` is emitted
+//!   and logind's `LockedHint` set on every change, however the lock screen
+//!   was started. A lock screen of another session of the same user (a
+//!   second sway on another VT) does not count.
 //! - `Lock` and `SetActive(true)` ask logind to lock the session, which is
 //!   what `loginctl lock-session` does; swayidle then starts the lock screen.
 //! - logind's `Unlock` signal (`loginctl unlock-session`) unlocks: the lock
 //!   screen gets the signal on which it unlocks and exits.
+//!
+//! The rest of the daemon follows the lock state through a [`LockWatch`]: a
+//! GNOME idle inhibitor only counts while the screen is unlocked (see
+//! [`crate::session`]).
 
 use glib::g_log;
 use std::fs;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -73,8 +80,10 @@ pub struct Locker {
     pub unlock_signal: String,
 }
 
-/// Where and how often to look for which lock screens.
+/// Where and how often to look for which lock screens, and the Wayland
+/// display they must run on (see `session_display`).
 pub struct Config {
+    pub display: Option<Vec<u8>>,
     pub proc_root: PathBuf,
     pub lockers: Vec<Locker>,
     pub interval: Duration,
@@ -83,6 +92,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            display: session_display(),
             proc_root: PathBuf::from("/proc"),
             lockers: LOCKERS
                 .iter()
@@ -98,6 +108,65 @@ impl Default for Config {
 
 /// When the screen was locked, while it is.
 type LockedSince = Arc<Mutex<Option<Instant>>>;
+
+/// Whether, and since when, the screen is locked, for the rest of the daemon.
+/// [`start`] keeps it current, and sends a wake-up through the channel from
+/// [`LockWatch::new`] whenever it changes.
+#[derive(Clone)]
+pub struct LockWatch {
+    since: LockedSince,
+    changed: async_channel::Sender<()>,
+}
+
+impl LockWatch {
+    /// A watch that starts from whether a lock screen of this session (see
+    /// [`find_lockers`]) runs right now, so that a daemon started on a locked
+    /// screen knows it from the start (counting the lock from then), and the
+    /// receiving end of its change wake-ups.
+    pub fn new() -> (Self, async_channel::Receiver<()>) {
+        let config = Config::default();
+        let locked = !find_lockers(
+            &config.proc_root,
+            current_uid(),
+            config.display.as_deref(),
+            &config.lockers,
+        )
+        .is_empty();
+        let (changed, changes) = async_channel::bounded(1);
+        let watch = Self {
+            since: Arc::new(Mutex::new(locked.then(Instant::now))),
+            changed,
+        };
+        (watch, changes)
+    }
+
+    /// When the screen was locked (as far as this daemon knows), while it is.
+    pub fn locked_since(&self) -> Option<Instant> {
+        *self.since.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    fn is_locked(&self) -> bool {
+        self.locked_since().is_some()
+    }
+
+    /// Record the lock state; a change wakes the receiver. Never blocks: a
+    /// wake-up already queued covers this change too, as the receiver reads
+    /// the state itself.
+    fn set(&self, locked: bool) {
+        let changed = {
+            let mut since = self.since.lock().unwrap();
+            let changed = since.is_some() != locked;
+            if changed {
+                *since = locked.then(Instant::now);
+            }
+            changed
+        };
+        if changed {
+            let _ = self.changed.try_send(());
+        }
+    }
+}
 
 struct ScreenSaver {
     locked_since: LockedSince,
@@ -154,9 +223,33 @@ fn current_uid() -> u32 {
     fs::metadata("/proc/self").map_or(u32::MAX, |m| m.uid())
 }
 
-/// Running processes of `uid` that are one of `lockers`. Zombies (a lock
-/// screen that exited but was not reaped yet) are not running.
-fn find_lockers<'l>(proc_root: &Path, uid: u32, lockers: &'l [Locker]) -> Vec<(u32, &'l Locker)> {
+/// The Wayland display of this daemon's session: its `WAYLAND_DISPLAY`,
+/// which sway sets for everything it starts, the lock screen included.
+fn session_display() -> Option<Vec<u8>> {
+    std::env::var_os("WAYLAND_DISPLAY")
+        .map(|display| display.into_vec())
+        .filter(|display| !display.is_empty())
+}
+
+/// The value of `name` in `environ`, the NUL-separated variables of
+/// /proc/<pid>/environ.
+fn env_value<'e>(environ: &'e [u8], name: &str) -> Option<&'e [u8]> {
+    environ
+        .split(|&b| b == 0)
+        .find_map(|var| var.strip_prefix(name.as_bytes())?.strip_prefix(b"="))
+}
+
+/// Running processes of `uid` that are one of `lockers` and run on the
+/// Wayland display `display`: their `WAYLAND_DISPLAY` is the same. The same
+/// user may run several sessions, each with its own lock screen. Without a
+/// display to tell them apart, every lock screen of `uid` counts. Zombies (a
+/// lock screen that exited but was not reaped yet) are not running.
+fn find_lockers<'l>(
+    proc_root: &Path,
+    uid: u32,
+    display: Option<&[u8]>,
+    lockers: &'l [Locker],
+) -> Vec<(u32, &'l Locker)> {
     let Ok(entries) = fs::read_dir(proc_root) else {
         return Vec::new();
     };
@@ -174,7 +267,14 @@ fn find_lockers<'l>(proc_root: &Path, uid: u32, lockers: &'l [Locker]) -> Vec<(u
             // The state follows the parenthesised name in /proc/<pid>/stat.
             let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
             let state = stat.rsplit_once(')')?.1.split_whitespace().next()?;
-            (state != "Z").then_some((pid, locker))
+            if state == "Z" {
+                return None;
+            }
+            if let Some(display) = display {
+                let environ = fs::read(entry.path().join("environ")).ok()?;
+                env_value(&environ, "WAYLAND_DISPLAY").filter(|&d| d == display)?;
+            }
+            Some((pid, locker))
         })
         .collect()
 }
@@ -188,10 +288,22 @@ fn unlock(pid: u32, locker: &Locker) {
     }
 }
 
-/// Provide `org.gnome.ScreenSaver` on `session`, for the login session that
-/// logind's `auto` resolves to on `system`. Only returns if that cannot be
-/// set up; later D-Bus errors are logged.
+/// [`serve_watched`] without a [`LockWatch`].
+#[cfg(test)]
 pub fn serve(session: &Connection, system: &Connection, config: Config) -> zbus::Result<()> {
+    serve_watched(session, system, config, None)
+}
+
+/// Provide `org.gnome.ScreenSaver` on `session`, for the login session that
+/// logind's `auto` resolves to on `system`, keeping `watch` (if any) current
+/// with the lock state. Only returns if that cannot be set up; later D-Bus
+/// errors are logged.
+fn serve_watched(
+    session: &Connection,
+    system: &Connection,
+    config: Config,
+    watch: Option<LockWatch>,
+) -> zbus::Result<()> {
     let locked_since = LockedSince::default();
     let login = zbus::block_on(async {
         let path = LoginManagerProxy::new(system)
@@ -218,17 +330,20 @@ pub fn serve(session: &Connection, system: &Connection, config: Config) -> zbus:
 
     let uid = current_uid();
     let Config {
+        display,
         proc_root,
         lockers,
         interval,
     } = config;
 
     let mut unlocks = zbus::block_on(login.receive_unlock())?;
-    let (unlock_root, unlock_lockers) = (proc_root.clone(), lockers.clone());
+    let (unlock_root, unlock_display, unlock_lockers) =
+        (proc_root.clone(), display.clone(), lockers.clone());
     thread::spawn(move || {
         zbus::block_on(async {
             while unlocks.next().await.is_some() {
-                for (pid, locker) in find_lockers(&unlock_root, uid, &unlock_lockers) {
+                let display = unlock_display.as_deref();
+                for (pid, locker) in find_lockers(&unlock_root, uid, display, &unlock_lockers) {
                     unlock(pid, locker);
                 }
             }
@@ -237,12 +352,19 @@ pub fn serve(session: &Connection, system: &Connection, config: Config) -> zbus:
 
     let ctxt = SignalContext::new(session, PATH)?;
     loop {
-        let locked = !find_lockers(&proc_root, uid, &lockers).is_empty();
+        let locked = !find_lockers(&proc_root, uid, display.as_deref(), &lockers).is_empty();
         let changed = {
             let mut since = locked_since.lock().unwrap();
             let changed = since.is_some() != locked;
             if changed {
                 *since = locked.then(Instant::now);
+            }
+            // Before GetActive can answer with the new state, so that what
+            // follows a lock (a stay-awake request, say) finds it recorded.
+            // Every round, not only on a change here: the watch may start
+            // from a lock screen that was gone before the first look.
+            if let Some(watch) = &watch {
+                watch.set(locked);
             }
             changed
         };
@@ -263,13 +385,15 @@ pub fn serve(session: &Connection, system: &Connection, config: Config) -> zbus:
 }
 
 /// Provide `org.gnome.ScreenSaver` on the user's buses for the lifetime of
-/// the daemon, from a thread of its own.
-pub fn start() {
-    thread::spawn(|| {
+/// the daemon, from a thread of its own, keeping `watch` current.
+pub fn start(watch: LockWatch) {
+    thread::spawn(move || {
         let result = zbus::block_on(async {
             Ok::<_, zbus::Error>((Connection::session().await?, Connection::system().await?))
         })
-        .and_then(|(session, system)| serve(&session, &system, Config::default()));
+        .and_then(|(session, system)| {
+            serve_watched(&session, &system, Config::default(), Some(watch))
+        });
         if let Err(e) = result {
             g_log!(
                 glib::LogLevel::Warning,
@@ -287,6 +411,8 @@ mod tests {
     use std::process::{Child, Stdio};
 
     const SESSION_PATH: &str = "/org/freedesktop/login1/session/_31";
+    /// The Wayland display of the session under test, and of its lock screens.
+    const TEST_DISPLAY: &str = "rpd-test-display";
 
     #[test]
     fn finds_running_lockers_of_the_user_only() {
@@ -297,6 +423,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
             fs::write(dir.join("stat"), format!("{pid} ({comm}) {state} 1 2 3\n")).unwrap();
+            fs::write(dir.join("environ"), "WAYLAND_DISPLAY=wayland-1\0").unwrap();
         };
         process("100", "gtklock", "S");
         process("101", "swaylock", "R");
@@ -306,15 +433,87 @@ mod tests {
         fs::create_dir_all(root.join("self")).unwrap();
         let lockers = Config::default().lockers;
 
-        let mut found: Vec<(u32, &str)> = find_lockers(&root, current_uid(), &lockers)
+        let display = Some(&b"wayland-1"[..]);
+        let mut found: Vec<(u32, &str)> = find_lockers(&root, current_uid(), display, &lockers)
             .into_iter()
             .map(|(pid, locker)| (pid, locker.unlock_signal.as_str()))
             .collect();
         found.sort();
         assert_eq!(found, vec![(100, "TERM"), (101, "USR1")]);
-        assert!(find_lockers(&root, current_uid().wrapping_add(1), &lockers).is_empty());
-        assert!(find_lockers(&root.join("missing"), current_uid(), &lockers).is_empty());
+        let other_uid = current_uid().wrapping_add(1);
+        assert!(find_lockers(&root, other_uid, display, &lockers).is_empty());
+        assert!(find_lockers(&root.join("missing"), current_uid(), display, &lockers).is_empty());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn finds_the_lockers_of_this_wayland_display_only() {
+        let root = std::env::temp_dir().join(format!("powerd-proc-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let process = |pid: &str, environ: Option<&str>| {
+            let dir = root.join(pid);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("comm"), "gtklock\n").unwrap();
+            fs::write(dir.join("stat"), format!("{pid} (gtklock) S 1 2 3\n")).unwrap();
+            if let Some(environ) = environ {
+                fs::write(dir.join("environ"), environ.replace(' ', "\0")).unwrap();
+            }
+        };
+        // Lock screens of two sway sessions of the same user, on wayland-1
+        // and wayland-2, one without WAYLAND_DISPLAY, and one whose
+        // environment cannot be read.
+        process("200", Some("HOME=/home/u WAYLAND_DISPLAY=wayland-1 "));
+        process("201", Some("WAYLAND_DISPLAY=wayland-2 HOME=/home/u "));
+        process("202", Some("HOME=/home/u DISPLAY=:0 "));
+        process(
+            "203",
+            Some("WAYLAND_DISPLAY_OLD=wayland-1 WAYLAND_DISPLAY=/run/user/1000/wayland-1 "),
+        );
+        process("204", None);
+        let lockers = Config::default().lockers;
+        let found = |display: Option<&str>| {
+            let mut pids: Vec<u32> =
+                find_lockers(&root, current_uid(), display.map(str::as_bytes), &lockers)
+                    .into_iter()
+                    .map(|(pid, _)| pid)
+                    .collect();
+            pids.sort();
+            pids
+        };
+
+        assert_eq!(found(Some("wayland-1")), vec![200]);
+        assert_eq!(found(Some("wayland-2")), vec![201]);
+        assert_eq!(found(Some("/run/user/1000/wayland-1")), vec![203]);
+        // A daemon without a display of its own counts them all, as before.
+        assert_eq!(found(None), vec![200, 201, 202, 203, 204]);
+        assert!(found(Some("wayland-3")).is_empty());
+        assert!(found(Some("")).is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn lock_watch_wakes_only_on_changes() {
+        let (changed, changes) = async_channel::bounded(1);
+        let watch = LockWatch {
+            since: LockedSince::default(),
+            changed,
+        };
+        watch.set(false);
+        assert!(changes.try_recv().is_err());
+        watch.set(true);
+        assert!(watch.is_locked());
+        // The lock counts from when it was first seen, not from every look.
+        let since = watch.locked_since();
+        watch.set(true);
+        assert_eq!(watch.locked_since(), since);
+        assert_eq!(changes.try_recv(), Ok(()));
+        // Changes while a wake-up is queued neither block nor queue another:
+        // the receiver reads the latest state.
+        watch.set(false);
+        watch.set(true);
+        assert_eq!(changes.try_recv(), Ok(()));
+        assert!(changes.try_recv().is_err());
+        assert!(watch.is_locked());
     }
 
     struct Bus(Child);
@@ -370,7 +569,10 @@ mod tests {
     impl FakeSession {
         fn lock(&self) {
             self.log.lock().unwrap().locks += 1;
-            let child = Command::new(&self.locker).spawn().unwrap();
+            let child = Command::new(&self.locker)
+                .env("WAYLAND_DISPLAY", TEST_DISPLAY)
+                .spawn()
+                .unwrap();
             self.children.lock().unwrap().push(child);
         }
 
@@ -463,6 +665,7 @@ mod tests {
                     &conn,
                     &conn,
                     Config {
+                        display: Some(TEST_DISPLAY.as_bytes().to_vec()),
                         proc_root: PathBuf::from("/proc"),
                         lockers: vec![Locker {
                             name: "rpd-test-lock".to_string(),
@@ -535,7 +738,10 @@ mod tests {
         // timeout) is followed too, and so is its end.
         zbus::block_on(FakeSession::unlock(&ctxt)).unwrap();
         expect(&mut changes, false);
-        let mut direct = Command::new(&locker).spawn().unwrap();
+        let mut direct = Command::new(&locker)
+            .env("WAYLAND_DISPLAY", TEST_DISPLAY)
+            .spawn()
+            .unwrap();
         expect(&mut changes, true);
         direct.kill().unwrap();
         direct.wait().unwrap();
@@ -543,6 +749,31 @@ mod tests {
         wait_until("LockedHint", || {
             log.lock().unwrap().hints == [true, false, true, false, true, false]
         });
+
+        // The lock screen of another session of the same user, on its own
+        // Wayland display, neither locks this session nor gets its unlock.
+        let mut other = Command::new(&locker)
+            .env("WAYLAND_DISPLAY", "rpd-test-other-display")
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            !zbus::block_on(client.get_active()).unwrap(),
+            "another display's lock screen counted"
+        );
+        zbus::block_on(client.lock()).unwrap();
+        expect(&mut changes, true);
+        zbus::block_on(FakeSession::unlock(&ctxt)).unwrap();
+        expect(&mut changes, false);
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "another display's lock screen was unlocked"
+        );
+        wait_until("LockedHint", || log.lock().unwrap().hints.len() == 8);
+        assert_eq!(log.lock().unwrap().hints[6..], [true, false]);
+        other.kill().unwrap();
+        other.wait().unwrap();
 
         for mut child in children.lock().unwrap().drain(..) {
             let _ = child.kill();
