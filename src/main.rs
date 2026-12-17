@@ -13,6 +13,7 @@ use std::{
 };
 use zbus::export::futures_util::future;
 
+mod accelerators;
 mod backlight;
 mod battery;
 mod brightness;
@@ -218,6 +219,9 @@ impl Manager {
         // or lost, which starts or stops swayidle.
         let tx_cpy = send_reload_event.clone();
         let link = sway_link::Link::start(presses, move || request_reload(&tx_cpy));
+        // The key grabs that org.gnome.Shell serves are sway bindings too,
+        // in the same sway.
+        accelerators::Accelerators::shared().follow(link.clone());
 
         // Send initial Reload
         request_reload(&send_reload_event);
