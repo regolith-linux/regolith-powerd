@@ -188,7 +188,7 @@ fn manager_environment(bus: &gio::DBusConnection) -> Option<Vec<String>> {
 
 /// Open a connection to the sway IPC socket at `socket`. Nothing waits
 /// longer than [`REPLY_TIMEOUT`] for sway.
-fn connect(socket: &Path) -> io::Result<UnixStream> {
+pub(crate) fn connect(socket: &Path) -> io::Result<UnixStream> {
     let stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
     stream.set_write_timeout(Some(REPLY_TIMEOUT))?;
