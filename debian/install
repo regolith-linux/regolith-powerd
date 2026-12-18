@@ -1,4 +1,6 @@
 target/release/regolith-powerd    usr/bin
+target/release/regolith-geoclue-agent usr/bin
 data/regolith-init-powerd.service usr/lib/systemd/user/
 data/regolith-swayidle.service    usr/lib/systemd/user/
 data/regolith-power-profiles.service usr/lib/systemd/user/
+data/regolith-geoclue-agent.service usr/lib/systemd/user/
