@@ -38,6 +38,8 @@ install-regolith-powerd:
 	$(CP) data/regolith-swayidle.service "$(DESTDIR)/usr/lib/systemd/user/"
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user"
 	$(CP) data/regolith-power-profiles.service "$(DESTDIR)/usr/lib/systemd/user/"
+	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user"
+	$(CP) data/regolith-swayidle-sleep.service "$(DESTDIR)/usr/lib/systemd/user/"
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user-preset"
 	printf '%s\n' 'enable regolith-init-powerd.service' > "$(DESTDIR)/usr/lib/systemd/user-preset/80-regolith-powerd.preset"
 	@$(MAKE) -f fedora/Makefile post-install

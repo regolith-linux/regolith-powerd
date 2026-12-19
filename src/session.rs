@@ -11,7 +11,8 @@
 //! it would hold off idleness for the active session too. swayidle's own
 //! commands skip what an idle inhibitor holds off while locked (the usual
 //! dim, blank and lock, and the sleep-inactive action), and everything
-//! while inactive (see `swayidle_commands`). In the X11 session
+//! while inactive (see `swayidle_commands` and
+//! `Manager::get_sleep_swayidle_commands`). In the X11 session
 //! the idle monitor stops counting idle time while an idle inhibitor is
 //! held, so its sleep-inactive action never runs then, locked or not; when
 //! the inhibitor goes away on a locked screen, that action counts from
@@ -20,12 +21,18 @@
 //! The gate follows every change at once, sleep cycles included: logind's
 //! `PrepareForSleep` only triggers another reconciliation.
 //!
-//! On a locked screen, inhibitor changes never restart swayidle: that would
+//! On a locked screen, inhibitor changes never restart a swayidle: that would
 //! start the lock screen's blank delays over, and stopping the old swayidle
 //! would turn blanked outputs back on. A suspend inhibitor is checked when
 //! the sleep-inactive action is due instead. With an idle inhibitor, the
 //! lock screen's short blank delay counts from the lock, however long the
 //! user had been idle before it.
+//!
+//! A logout inhibitor (an editor with unsaved work) holds back an idle
+//! logout the way a suspend inhibitor holds back an idle suspend: it is
+//! checked when the action is due, and when it goes away the action counts
+//! afresh (unlocked) or runs if it is overdue (locked). Whatever newly holds
+//! the action back on a locked screen takes the idle-action warning down.
 
 use glib::g_log;
 use std::rc::Rc;
@@ -43,8 +50,9 @@ fn warn_reconcile_failed(e: zbus::Error) {
     );
 }
 
-const INHIBIT_IDLE: u32 = 1 << 3;
-const INHIBIT_SUSPEND: u32 = 1 << 2;
+pub(crate) const INHIBIT_IDLE: u32 = 1 << 3;
+pub(crate) const INHIBIT_SUSPEND: u32 = 1 << 2;
+pub(crate) const INHIBIT_LOGOUT: u32 = 1 << 0;
 const MAX_POLL_SECS: u32 = 30;
 const SESSION_MANAGER: &str = "org.gnome.SessionManager";
 const LOGIND: &str = "org.freedesktop.login1";
@@ -68,7 +76,8 @@ fn poll_interval(idle_delay_secs: u32) -> Duration {
 )]
 pub trait SessionManager {
     /// Aggregated inhibitor flags (`GsmManagerInhibitFlag`). This daemon acts
-    /// on the `SUSPEND` (`1 << 2`) and `IDLE` (`1 << 3`) bits.
+    /// on the `LOGOUT` (`1 << 0`), `SUSPEND` (`1 << 2`) and `IDLE` (`1 << 3`)
+    /// bits.
     #[dbus_proxy(property)]
     fn inhibited_actions(&self) -> zbus::Result<u32>;
 
@@ -109,6 +118,17 @@ pub enum IdleChange {
     /// Told once per lock, and not after the session came back to the
     /// foreground during it.
     FreshLockIdle(Instant),
+    /// A logout inhibitor came or went on an unlocked screen: the idle
+    /// period of the sleep-inactive action starts over (only its swayidle
+    /// is restarted, so the screen's timeouts go on).
+    LogoutInhibitorChanged,
+    /// The logout inhibitor went away at this instant on a locked screen:
+    /// as [`Self::SuspendAllowedWhileLocked`].
+    LogoutAllowedWhileLocked(Instant),
+    /// An inhibitor came on a locked screen; these are the inhibited actions
+    /// now. If they hold the sleep-inactive action back, its warning comes
+    /// down (unlocked, logind's idle lock or a restart takes care of that).
+    InhibitedWhileLocked(u32),
 }
 
 /// How long after a lock the outputs go off while idleness is inhibited.
@@ -209,6 +229,11 @@ pub async fn run_inhibits(
                     IdleChange::FreshLockIdle(since) => {
                         glib::spawn_future_local(crate::blank_fresh_lock(since));
                     }
+                    IdleChange::LogoutInhibitorChanged => idle.start_idle_period_over(),
+                    IdleChange::LogoutAllowedWhileLocked(at) => idle.request_overdue_sleep(at),
+                    IdleChange::InhibitedWhileLocked(actions) => {
+                        idle.request_withdraw_if_held(actions)
+                    }
                 },
             )
             .await
@@ -280,6 +305,21 @@ async fn sync_from_session(
             on_change(IdleChange::SuspendAllowedWhileLocked(Instant::now()))
         }
         _ => {}
+    }
+    let logout_before = actions_before.map(|a| a & INHIBIT_LOGOUT != 0);
+    let logout_inhibited = actions & INHIBIT_LOGOUT != 0;
+    match (logout_before, locked) {
+        (Some(before), None) if before != logout_inhibited => {
+            on_change(IdleChange::LogoutInhibitorChanged)
+        }
+        (Some(true), Some(_)) if !logout_inhibited => {
+            on_change(IdleChange::LogoutAllowedWhileLocked(Instant::now()))
+        }
+        _ => {}
+    }
+    let held_now = actions & (INHIBIT_IDLE | INHIBIT_SUSPEND | INHIBIT_LOGOUT);
+    if locked.is_some() && actions_before.is_some_and(|before| held_now & !before != 0) {
+        on_change(IdleChange::InhibitedWhileLocked(actions));
     }
     if idle_before && actions & INHIBIT_IDLE == 0 && locked.is_some() && session_active {
         on_change(IdleChange::IdleAllowedWhileLocked(Instant::now()));
@@ -735,20 +775,22 @@ mod tests {
             locked.set(Some(Instant::now()));
             lock_changed.try_send(()).unwrap();
             await_released(idle).await;
-            // A stay-awake request on the locked screen takes nothing.
+            // A stay-awake request on the locked screen takes nothing; the
+            // new suspend inhibitor is told, for the warning.
             actions.store(INHIBIT_IDLE | INHIBIT_SUSPEND, Ordering::SeqCst);
             emit_inhibited_actions_changed(&server, INHIBIT_IDLE | INHIBIT_SUSPEND).await;
             let (what, _sleep) = calls.recv().await.unwrap();
             assert_eq!(what, "sleep");
             no_calls_for_a_while().await;
-            told_so_far(&[HeldBackAgain, Ready]).await;
+            let held = InhibitedWhileLocked(INHIBIT_IDLE | INHIBIT_SUSPEND);
+            told_so_far(&[HeldBackAgain, Ready, held]).await;
 
             // Unlocking takes it again and undoes what the timeouts did.
             locked.set(None);
             lock_changed.try_send(()).unwrap();
             let (what, idle) = calls.recv().await.unwrap();
             assert_eq!(what, "idle");
-            told_so_far(&[HeldBackAgain, Ready, HeldBackAgain]).await;
+            told_so_far(&[HeldBackAgain, Ready, held, HeldBackAgain]).await;
 
             // In the background it goes, locked or not.
             active.store(false, Ordering::SeqCst);
@@ -760,7 +802,7 @@ mod tests {
             locked.set(None);
             lock_changed.try_send(()).unwrap();
             no_calls_for_a_while().await;
-            told_so_far(&[HeldBackAgain, Ready, HeldBackAgain]).await;
+            told_so_far(&[HeldBackAgain, Ready, held, HeldBackAgain]).await;
 
             // Back in front, the countdowns start over and the lock returns.
             active.store(true, Ordering::SeqCst);
@@ -770,6 +812,7 @@ mod tests {
             told_so_far(&[
                 HeldBackAgain,
                 Ready,
+                held,
                 HeldBackAgain,
                 BackInFront,
                 HeldBackAgain,
@@ -786,16 +829,52 @@ mod tests {
             emit_session_is_active_changed(&server, true).await;
             no_calls_for_a_while().await;
             // Dropping the suspend inhibitor unlocked re-arms the timeouts.
-            told_so_far(&[
+            let so_far = [
                 HeldBackAgain,
                 Ready,
+                held,
                 HeldBackAgain,
                 BackInFront,
                 HeldBackAgain,
                 SuspendInhibitorChanged,
                 BackInFront,
-            ])
-            .await;
+            ];
+            told_so_far(&so_far).await;
+
+            // A logout inhibitor coming and going unlocked starts the idle
+            // period over; it takes no logind lock.
+            actions.store(INHIBIT_LOGOUT, Ordering::SeqCst);
+            emit_inhibited_actions_changed(&server, INHIBIT_LOGOUT).await;
+            no_calls_for_a_while().await;
+            let mut expected = so_far.to_vec();
+            expected.push(LogoutInhibitorChanged);
+            told_so_far(&expected).await;
+            // On the locked screen its drop is told with its time, and its
+            // return for the warning.
+            locked.set(Some(Instant::now()));
+            lock_changed.try_send(()).unwrap();
+            no_calls_for_a_while().await;
+            let dropped = Instant::now();
+            actions.store(0, Ordering::SeqCst);
+            emit_inhibited_actions_changed(&server, 0).await;
+            while told.borrow().len() < expected.len() + 1 {
+                glib::timeout_future(Duration::from_millis(10)).await;
+            }
+            let change = told.borrow()[expected.len()];
+            assert!(
+                matches!(change, LogoutAllowedWhileLocked(at) if at >= dropped),
+                "{change:?}"
+            );
+            expected.push(change);
+            actions.store(INHIBIT_LOGOUT, Ordering::SeqCst);
+            emit_inhibited_actions_changed(&server, INHIBIT_LOGOUT).await;
+            expected.push(InhibitedWhileLocked(INHIBIT_LOGOUT));
+            told_so_far(&expected).await;
+            // Unlocking with it still there tells nothing.
+            locked.set(None);
+            lock_changed.try_send(()).unwrap();
+            no_calls_for_a_while().await;
+            assert_eq!(*told.borrow(), expected);
         };
         pin_mut!(watch, sequence);
         match future::select(watch, sequence).await {
@@ -878,14 +957,20 @@ mod tests {
                 matches!(change, SuspendAllowedWhileLocked(at) if at > since && at <= told_at),
                 "{change:?}"
             );
+            // Its return is told, for the warning, and restarts nothing.
             actions.store(INHIBIT_IDLE | INHIBIT_SUSPEND, Ordering::SeqCst);
             emit_inhibited_actions_changed(&server, INHIBIT_IDLE | INHIBIT_SUSPEND).await;
             let (what, _sleep) = calls.recv().await.unwrap();
             assert_eq!(what, "sleep");
+            wait_for(4).await;
+            assert_eq!(
+                told.borrow()[3].1,
+                InhibitedWhileLocked(INHIBIT_IDLE | INHIBIT_SUSPEND)
+            );
             // The blank delay from the lock is kept, once, with no change
             // signal to wake the watcher.
-            wait_for(4).await;
-            let (at, change) = told.borrow()[3];
+            wait_for(5).await;
+            let (at, change) = told.borrow()[4];
             assert_eq!(change, FreshLockIdle(since));
             assert!(at >= since + FRESH_LOCK_BLANK, "told early");
             assert!(
@@ -894,7 +979,7 @@ mod tests {
             );
             emit_inhibited_actions_changed(&server, INHIBIT_IDLE | INHIBIT_SUSPEND).await;
             glib::timeout_future(Duration::from_millis(300)).await;
-            assert_eq!(told.borrow().len(), 4);
+            assert_eq!(told.borrow().len(), 5);
 
             // A new lock without an idle inhibitor: told once one comes, as
             // its delay is up.
@@ -902,32 +987,37 @@ mod tests {
             lock_changed.try_send(()).unwrap();
             let (what, idle) = calls.recv().await.unwrap();
             assert_eq!(what, "idle");
-            wait_for(5).await;
+            wait_for(6).await;
             actions.store(0, Ordering::SeqCst);
             emit_inhibited_actions_changed(&server, 0).await;
             await_released(idle).await;
-            wait_for(6).await;
+            wait_for(7).await;
             let since = Instant::now() - FRESH_LOCK_BLANK;
             locked.set(Some(since));
             lock_changed.try_send(()).unwrap();
             glib::timeout_future(Duration::from_millis(300)).await;
-            assert_eq!(told.borrow().len(), 6);
+            assert_eq!(told.borrow().len(), 7);
             actions.store(INHIBIT_IDLE, Ordering::SeqCst);
             emit_inhibited_actions_changed(&server, INHIBIT_IDLE).await;
-            wait_for(7).await;
+            wait_for(9).await;
             assert_eq!(
-                changes(&told)[4..],
-                [HeldBackAgain, SuspendInhibitorChanged, FreshLockIdle(since)]
+                changes(&told)[5..],
+                [
+                    HeldBackAgain,
+                    SuspendInhibitorChanged,
+                    InhibitedWhileLocked(INHIBIT_IDLE),
+                    FreshLockIdle(since)
+                ]
             );
 
             // The idle inhibitor going away on the locked screen is told with
             // its time (the sleep-inactive action counts from then); coming
-            // back on it tells nothing.
+            // back on it takes no logind lock, and is told for the warning.
             let dropped = Instant::now();
             actions.store(0, Ordering::SeqCst);
             emit_inhibited_actions_changed(&server, 0).await;
-            wait_for(8).await;
-            let (told_at, change) = told.borrow()[7];
+            wait_for(10).await;
+            let (told_at, change) = told.borrow()[9];
             assert!(
                 matches!(change, IdleAllowedWhileLocked(at) if at >= dropped && at <= told_at),
                 "{change:?}"
@@ -936,7 +1026,7 @@ mod tests {
             emit_inhibited_actions_changed(&server, INHIBIT_IDLE).await;
             glib::timeout_future(Duration::from_millis(300)).await;
             assert!(calls.try_recv().is_err(), "unexpected logind lock");
-            assert_eq!(told.borrow().len(), 8);
+            assert_eq!(changes(&told)[10..], [InhibitedWhileLocked(INHIBIT_IDLE)]);
 
             // Back in front on a lock taken in the background: the
             // countdowns begin afresh, nothing is due from the lock.
@@ -944,7 +1034,7 @@ mod tests {
             lock_changed.try_send(()).unwrap();
             let (what, idle) = calls.recv().await.unwrap();
             assert_eq!(what, "idle");
-            wait_for(9).await;
+            wait_for(12).await;
             active.store(false, Ordering::SeqCst);
             emit_session_is_active_changed(&server, false).await;
             await_released(idle).await;
@@ -952,9 +1042,9 @@ mod tests {
             lock_changed.try_send(()).unwrap();
             active.store(true, Ordering::SeqCst);
             emit_session_is_active_changed(&server, true).await;
-            wait_for(10).await;
+            wait_for(13).await;
             glib::timeout_future(Duration::from_millis(300)).await;
-            assert_eq!(changes(&told)[8..], [HeldBackAgain, BackInFront]);
+            assert_eq!(changes(&told)[11..], [HeldBackAgain, BackInFront]);
         };
         pin_mut!(watch, sequence);
         match future::select(watch, sequence).await {
