@@ -33,8 +33,9 @@ mod session;
 mod sway_link;
 mod swayidle;
 
-// Removable-media automount and its passphrase prompts.
+// Removable-media automount, its passphrase prompts and autorun.
 mod automount;
+mod autorun;
 mod prompter;
 mod secret_exchange;
 
