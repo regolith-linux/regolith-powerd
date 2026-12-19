@@ -32,6 +32,8 @@ check:
 install-regolith-powerd:
 	$(INSTALL) -d "$(DESTDIR)/usr/bin"
 	$(CP) target/release/regolith-powerd "$(DESTDIR)/usr/bin/"
+	$(INSTALL) -d "$(DESTDIR)/usr/bin"
+	$(CP) target/release/regolith-geoclue-agent "$(DESTDIR)/usr/bin/"
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user"
 	$(CP) data/regolith-init-powerd.service "$(DESTDIR)/usr/lib/systemd/user/"
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user"
@@ -39,9 +41,11 @@ install-regolith-powerd:
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user"
 	$(CP) data/regolith-power-profiles.service "$(DESTDIR)/usr/lib/systemd/user/"
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user"
+	$(CP) data/regolith-geoclue-agent.service "$(DESTDIR)/usr/lib/systemd/user/"
+	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user"
 	$(CP) data/regolith-swayidle-sleep.service "$(DESTDIR)/usr/lib/systemd/user/"
 	$(INSTALL) -d "$(DESTDIR)/usr/lib/systemd/user-preset"
-	printf '%s\n' 'enable regolith-init-powerd.service' > "$(DESTDIR)/usr/lib/systemd/user-preset/80-regolith-powerd.preset"
+	printf '%s\n' 'enable regolith-init-powerd.service' 'enable regolith-geoclue-agent.service' > "$(DESTDIR)/usr/lib/systemd/user-preset/80-regolith-powerd.preset"
 	@$(MAKE) -f fedora/Makefile post-install
 
 .PHONY: install post-install
@@ -52,7 +56,7 @@ post-install:
 	  glib-compile-schemas /usr/share/glib-2.0/schemas 2>/dev/null || true; \
 	  for d in /usr/share/icons/*/; do [ -f "$$d/index.theme" ] && gtk-update-icon-cache -q -f "$$d" || true; done; \
 	  command -v fc-cache >/dev/null && fc-cache -s >/dev/null 2>&1 || true; \
-	  systemctl --global preset regolith-init-powerd.service || true; \
+	  systemctl --global preset regolith-init-powerd.service regolith-geoclue-agent.service || true; \
 	  update-desktop-database -q /usr/share/applications 2>/dev/null || true; \
 	fi
 
