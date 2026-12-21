@@ -14,6 +14,7 @@ use std::{
 };
 use zbus::export::futures_util::future;
 
+mod active_session;
 mod backlight;
 mod battery;
 mod brightness;
@@ -39,16 +40,20 @@ mod prompter;
 mod secret_exchange;
 
 /// What decides the idle actions besides the settings: the power source
-/// (UPower's `OnBattery`). gnome-settings-daemon re-arms its idle timers
-/// when it changes; here a move between sources starts the idle period of
-/// the sleep-inactive action over (see [`IdleState::update`]). Whether a
-/// GNOME application inhibits suspend or logging out is checked when the
-/// sleep-inactive action is due (see [`sleep_guards`]); the session
-/// inhibition bridge has the timers re-armed when that changes on an
-/// unlocked screen (see [`crate::session`]).
+/// (UPower's `OnBattery`), and whether the session is in the background on
+/// its seat (another session is active there, see [`active_session`]).
+/// gnome-settings-daemon re-arms its idle timers when either changes; here
+/// a move between sources, or the session coming to the foreground, starts
+/// the idle period of the sleep-inactive action over (see
+/// [`IdleState::update`]), and a session in the background arms no idle
+/// action at all. Whether a GNOME application inhibits suspend or logging
+/// out is checked when the sleep-inactive action is due (see
+/// [`sleep_guards`]); the session inhibition bridge has the timers re-armed
+/// when that changes on an unlocked screen (see [`crate::session`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IdleContext {
     pub on_battery: bool,
+    pub session_inactive: bool,
 }
 
 /// Shared idle context plus a way to ask the manager to re-arm the timers.
@@ -178,14 +183,17 @@ impl IdleState {
 
     /// Change the context, and ask for a reload if it changed. A move
     /// between power sources starts the idle period of the sleep-inactive
-    /// action over, even when both sources have the same settings.
+    /// action over, even when both sources have the same settings, and so
+    /// does the session going to the background or coming back: back in
+    /// front, the action and its warning count from then, not from an idle
+    /// time gathered while another session was in use.
     pub fn update(&self, f: impl FnOnce(&mut IdleContext)) {
         let old = self.context.get();
         let mut ctx = old;
         f(&mut ctx);
         if ctx != old {
             self.context.set(ctx);
-            if ctx.on_battery != old.on_battery {
+            if ctx.on_battery != old.on_battery || ctx.session_inactive != old.session_inactive {
                 self.fresh_period.set(true);
             }
             self.request_reload();
@@ -314,6 +322,16 @@ impl Manager {
         // sway is back. A fresh idle period restarts only the second, so the
         // screen's timeouts go on counting and none of their resume commands
         // runs: a blanked screen stays blank, a dimmed one dimmed.
+        //
+        // While the session is in the background on its seat, neither
+        // swayidle has a timeout: the screen's keeps only the commands
+        // around a sleep cycle and logind's lock request, so that the
+        // session still locks before the machine sleeps, and the sleep one
+        // has nothing to count. Both units keep running rather than being
+        // stopped as without sway, as the lock before sleep has to stay.
+        // Going to the background and coming back changes both configs, so
+        // both swayidles restart then, and the idle period starts afresh in
+        // front.
         let mut screen = swayidle::Swayidle::new(swayidle::config_path(), swayidle::restart_unit);
         let mut sleep =
             swayidle::Swayidle::new(swayidle::sleep_config_path(), swayidle::restart_sleep_unit);
@@ -376,6 +394,13 @@ impl Manager {
                             run_overdue_sleep(since, &action, warning.as_deref()).await
                         });
                     }
+                }
+                // A session in the background has no sleep-inactive action
+                // (see [`Manager::sleep_timeout`]), so the one that
+                // [`sleep_from`] still waits to run, counted from before,
+                // is dropped too. Back in front, the action counts afresh.
+                if self.idle.get().session_inactive {
+                    self.idle.sleep_counts_from.set(None);
                 }
                 // Restarting a swayidle starts its idle count again, so an
                 // unchanged config leaves the running one alone (for example
@@ -488,6 +513,7 @@ impl Manager {
                 self.lockdown_settings.disable_lock_screen(),
             ),
             lock_delay: self.screensaver_settings.lock_delay(),
+            session_inactive: self.idle.get().session_inactive,
         }
     }
 
@@ -586,7 +612,9 @@ impl Manager {
     /// The sleep-inactive timeout swayidle arms. Like gnome-settings-daemon,
     /// only the one of the power source in use is armed; the manager re-arms
     /// the timers when the source changes. None when there is nothing to
-    /// arm: the type is nothing, or the timeout is 0, which means never.
+    /// arm: the type is nothing, the timeout is 0, which means never, or the
+    /// session is in the background on its seat, where a suspend or power
+    /// off would act on the machine under the session in use.
     /// What holds the action back is checked when it is due (see
     /// [`Self::get_sleep_swayidle_commands`]).
     ///
@@ -599,6 +627,9 @@ impl Manager {
         battery_type: SleepInactiveBatteryType,
         battery_timeout: i32,
     ) -> Option<SleepTimeout> {
+        if ctx.session_inactive {
+            return None;
+        }
         let ((action, resume), texts, timeout) = if ctx.on_battery {
             (
                 Self::battery_sleep_cmds(battery_type),
@@ -760,6 +791,9 @@ struct IdleSettings {
     locks: LockTriggers,
     /// `lock-delay`, seconds from the blank to the idle lock
     lock_delay: u32,
+    /// The session is in the background on its seat (see
+    /// [`IdleContext::session_inactive`]): no timeout at all
+    session_inactive: bool,
 }
 
 /// The commands of the swayidle for the screen for `settings`, each as its
@@ -767,9 +801,39 @@ struct IdleSettings {
 /// `timeout <seconds> <command> [resume <command>]`, `before-sleep
 /// <command>`, `after-resume <command>` and `lock <command>`. Each is a
 /// line of swayidle's config file (see [`swayidle::config`]).
+///
+/// A session in the background on its seat gets no timeout at all, as
+/// gnome-settings-daemon arms no idle action in an inactive session: its
+/// idle time only grows, as nobody types there, and its dim would set the
+/// backlight of the screen in use. It keeps the commands around a sleep
+/// cycle and logind's lock request, so that it is locked when the machine
+/// sleeps or when every session is locked.
 fn swayidle_commands(settings: &IdleSettings) -> Vec<Vec<String>> {
     let mut commands = Vec::new();
     let lock_screen = Manager::get_lock_cmd(LOCKER, LOCK_WAIT);
+    if !settings.session_inactive {
+        commands.append(&mut idle_timeouts(settings, &lock_screen));
+    }
+
+    let pause_audio = "playerctl -a pause";
+    let before_sleep = if settings.locks.before_sleep {
+        format!("{DISPLAY_OFF};{lock_screen};{pause_audio};sleep 1")
+    } else {
+        format!("{DISPLAY_OFF};{pause_audio};sleep 1")
+    };
+    commands.push(vec!["before-sleep".to_owned(), before_sleep]);
+    commands.push(vec!["after-resume".to_owned(), DISPLAY_ON.to_owned()]);
+    if settings.locks.on_request {
+        commands.push(vec!["lock".to_owned(), lock_screen]);
+    }
+    commands
+}
+
+/// The timeouts of the swayidle for the screen for `settings`, as
+/// [`swayidle_commands`] gives them, `lock_screen` being the idle lock's
+/// command.
+fn idle_timeouts(settings: &IdleSettings, lock_screen: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
     let times = idle_times(settings.idle_delay, settings.idle_dim);
 
     // While a GNOME application inhibits idleness, the screen doesn't dim,
@@ -777,8 +841,10 @@ fn swayidle_commands(settings: &IdleSettings) -> Vec<Vec<String>> {
     // itself through logind's idle lock while the screen is unlocked; on a
     // locked screen, where only the locked-screen blanking goes on, they
     // leave themselves out (as does the sleep-inactive action, see
-    // [`Manager::get_sleep_swayidle_commands`]). In the background nothing
-    // runs at all.
+    // [`Manager::get_sleep_swayidle_commands`]). In the background, as
+    // gnome-session tells it, nothing runs at all; a session that logind
+    // tells is in the background gets none of these timeouts in the first
+    // place (see [`swayidle_commands`]).
     let usual_idle = [SESSION_IN_FOREGROUND, IDLE_NOT_INHIBITED];
 
     if let Some(dim_timeout_sec) = times.dim {
@@ -807,7 +873,7 @@ fn swayidle_commands(settings: &IdleSettings) -> Vec<Vec<String>> {
             let lock_timeout_sec = display_off_timeout_sec.saturating_add(settings.lock_delay);
             commands.push(Manager::get_timeout_cmd(
                 lock_timeout_sec,
-                &only_if(&usual_idle, &lock_screen),
+                &only_if(&usual_idle, lock_screen),
             ));
         }
     }
@@ -819,18 +885,6 @@ fn swayidle_commands(settings: &IdleSettings) -> Vec<Vec<String>> {
     // Whether the user has been idle since a lock, for the fresh-lock blank
     // (see [`blank_fresh_lock`])
     commands.push(idle_mark_command());
-
-    let pause_audio = "playerctl -a pause";
-    let before_sleep = if settings.locks.before_sleep {
-        format!("{DISPLAY_OFF};{lock_screen};{pause_audio};sleep 1")
-    } else {
-        format!("{DISPLAY_OFF};{pause_audio};sleep 1")
-    };
-    commands.push(vec!["before-sleep".to_owned(), before_sleep]);
-    commands.push(vec!["after-resume".to_owned(), DISPLAY_ON.to_owned()]);
-    if settings.locks.on_request {
-        commands.push(vec!["lock".to_owned(), lock_screen]);
-    }
     commands
 }
 
@@ -890,6 +944,7 @@ mod swayidle_config_tests {
                 on_request: true,
             },
             lock_delay: 0,
+            session_inactive: false,
         }
     }
 
@@ -1097,6 +1152,114 @@ mod swayidle_config_tests {
             config(&with(false, false, false, 0)),
             lines(&[DIM, BLANK], &tail(BEFORE_SLEEP, &[]))
         );
+    }
+
+    #[test]
+    fn a_session_in_the_background_gets_no_timeout() {
+        let background = |settings| IdleSettings {
+            session_inactive: true,
+            ..settings
+        };
+        // No dim, blank, idle lock, locked-screen blank or idle mark: only
+        // the lock before a sleep and on logind's request, so that the
+        // session is still locked when the machine sleeps.
+        assert_eq!(
+            config(&background(defaults())),
+            [LOCK_BEFORE_SLEEP, AFTER_RESUME, LOCK]
+        );
+        // Without the locks, only the commands around a sleep cycle.
+        let no_locks = IdleSettings {
+            locks: LockTriggers {
+                idle: false,
+                before_sleep: false,
+                on_request: false,
+            },
+            ..defaults()
+        };
+        assert_eq!(config(&background(no_locks)), [BEFORE_SLEEP, AFTER_RESUME]);
+        // Whatever the idle times.
+        let never = IdleSettings {
+            idle_delay: 0,
+            idle_dim: false,
+            ..defaults()
+        };
+        assert_eq!(config(&background(never)), config(&background(defaults())));
+    }
+
+    #[test]
+    fn going_to_the_background_and_back_restarts_both_swayidles() {
+        use std::{cell::Cell, error::Error, fs, rc::Rc};
+        let dir = std::env::temp_dir().join(format!(
+            "regolith-powerd-test-{}-background-restarts",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        // Stand-ins for the units' restarts, which count them.
+        let counter = |count: &Rc<Cell<u32>>| {
+            let count = count.clone();
+            move || {
+                count.set(count.get() + 1);
+                std::future::ready(Ok::<(), Box<dyn Error>>(()))
+            }
+        };
+        let (screen_restarts, sleep_restarts) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let mut screen =
+            swayidle::Swayidle::new(dir.join("screen.conf"), counter(&screen_restarts));
+        let mut sleep = swayidle::Swayidle::new(dir.join("sleep.conf"), counter(&sleep_restarts));
+        let context = glib::MainContext::new();
+        // What a reload puts in force for the context `ctx`, with GNOME's
+        // defaults and an idle suspend after 20 minutes on AC.
+        let mut reload = |ctx: IdleContext| {
+            let screen_config = swayidle::config(&swayidle_commands(&IdleSettings {
+                session_inactive: ctx.session_inactive,
+                ..defaults()
+            }));
+            let sleep_timeout = Manager::sleep_timeout(
+                ctx,
+                SleepInactiveAcType::Suspend,
+                1200,
+                SleepInactiveBatteryType::Nothing,
+                0,
+            );
+            let sleep_config = swayidle::config(&Manager::get_sleep_swayidle_commands(
+                sleep_timeout.as_ref(),
+                WARN,
+                CLOSE,
+            ));
+            context.block_on(async {
+                screen.apply(screen_config, false).await.unwrap();
+                sleep.apply(sleep_config, false).await.unwrap();
+            });
+        };
+        let front = IdleContext::default();
+        let back = IdleContext {
+            session_inactive: true,
+            ..front
+        };
+        reload(front);
+        assert_eq!((screen_restarts.get(), sleep_restarts.get()), (1, 1));
+        // Another reload in front keeps both counting.
+        reload(front);
+        assert_eq!((screen_restarts.get(), sleep_restarts.get()), (1, 1));
+        // To the background: both restart without their timeouts; the
+        // stopping sleep swayidle takes its warning down.
+        reload(back);
+        assert_eq!((screen_restarts.get(), sleep_restarts.get()), (2, 2));
+        assert!(!fs::read_to_string(dir.join("screen.conf"))
+            .unwrap()
+            .contains("timeout"));
+        assert!(!fs::read_to_string(dir.join("sleep.conf"))
+            .unwrap()
+            .contains("timeout"));
+        reload(back);
+        assert_eq!((screen_restarts.get(), sleep_restarts.get()), (2, 2));
+        // Back in front: both restart, so the idle period starts afresh.
+        reload(front);
+        assert_eq!((screen_restarts.get(), sleep_restarts.get()), (3, 3));
+        assert!(fs::read_to_string(dir.join("sleep.conf"))
+            .unwrap()
+            .contains("systemctl suspend"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1342,7 +1505,7 @@ mod reload_tests {
     use std::{sync::mpsc, time::Duration};
 
     #[test]
-    fn a_power_source_move_or_a_resume_starts_the_idle_period_over() {
+    fn a_power_source_move_a_resume_or_the_foreground_starts_the_idle_period_over() {
         let (send, recv) = async_channel::bounded(1);
         let idle = IdleState::new(send);
         // A restart is no fresh period of its own (it restarts both
@@ -1363,6 +1526,18 @@ mod reload_tests {
         idle.update(|c| c.on_battery = false);
         assert_eq!(recv.try_recv(), Ok(()));
         assert!(idle.take_fresh_period());
+        // The session coming back to the foreground is, and so is going to
+        // the background (its sleep swayidle then has nothing to count).
+        idle.update(|c| c.session_inactive = true);
+        assert_eq!(recv.try_recv(), Ok(()));
+        assert!(idle.take_fresh_period());
+        idle.update(|c| c.session_inactive = true);
+        assert!(recv.try_recv().is_err());
+        assert!(!idle.take_fresh_period());
+        idle.update(|c| c.session_inactive = false);
+        assert_eq!(recv.try_recv(), Ok(()));
+        assert!(idle.take_fresh_period());
+        assert!(!idle.restart.get());
         // A resume (or a logout inhibitor change, unlocked) is too.
         idle.start_idle_period_over();
         assert_eq!(recv.try_recv(), Ok(()));
@@ -2471,8 +2646,14 @@ mod idle_tests {
         SLEEP_DUE_MARK, SLEEP_NOT_HELD, SUSPEND_NOT_INHIBITED, SUSPEND_WARNING, WARNING_DUE_MARK,
     };
 
-    const ON_AC: IdleContext = IdleContext { on_battery: false };
-    const ON_BATTERY: IdleContext = IdleContext { on_battery: true };
+    const ON_AC: IdleContext = IdleContext {
+        on_battery: false,
+        session_inactive: false,
+    };
+    const ON_BATTERY: IdleContext = IdleContext {
+        on_battery: true,
+        session_inactive: false,
+    };
 
     fn warning(delay: u32, (summary, body): (&'static str, &'static str)) -> Option<IdleWarning> {
         Some(IdleWarning {
@@ -2561,6 +2742,42 @@ mod idle_tests {
     }
 
     #[test]
+    fn a_session_in_the_background_arms_no_sleep_action_and_no_warning() {
+        let background = |ctx| IdleContext {
+            session_inactive: true,
+            ..ctx
+        };
+        // Every action, on either source: suspend, hibernate and power off
+        // would act on the machine under the session in use, and a blank,
+        // a logout or the power-off dialog have nobody to act for.
+        let types = [
+            (Ac::Suspend, Battery::Suspend),
+            (Ac::Hibernate, Battery::Hibernate),
+            (Ac::Shutdown, Battery::Shutdown),
+            (Ac::Blank, Battery::Blank),
+            (Ac::Logout, Battery::Logout),
+            (Ac::Interactive, Battery::Interactive),
+        ];
+        for ctx in [ON_AC, ON_BATTERY] {
+            for (ac, battery) in types {
+                assert!(
+                    Manager::sleep_timeout(ctx, ac, 60, battery, 60).is_some(),
+                    "{ac:?} {battery:?} in front"
+                );
+                assert_eq!(
+                    Manager::sleep_timeout(background(ctx), ac, 60, battery, 60),
+                    None,
+                    "{ac:?} {battery:?} in the background"
+                );
+            }
+        }
+        // So the sleep swayidle counts nothing: no warning, no action, only
+        // the lock hook that connects it to logind.
+        let commands = Manager::get_sleep_swayidle_commands(None, "warn", "close");
+        assert_eq!(commands, [["lock", ":"]]);
+    }
+
+    #[test]
     fn idle_state_asks_for_a_reload_only_when_the_context_changes() {
         let (send, recv) = async_channel::bounded(1);
         let idle = IdleState::new(send);
@@ -2577,6 +2794,14 @@ mod idle_tests {
         idle.update(|c| c.on_battery = true);
         assert_eq!(recv.try_recv(), Ok(()));
         assert!(recv.try_recv().is_err());
+        // The session going to the background and back re-arms; staying
+        // there doesn't.
+        idle.update(|c| c.session_inactive = true);
+        assert_eq!(recv.try_recv(), Ok(()));
+        idle.update(|c| c.session_inactive = true);
+        assert!(recv.try_recv().is_err());
+        idle.update(|c| c.session_inactive = false);
+        assert_eq!(recv.try_recv(), Ok(()));
     }
 
     #[test]
@@ -2853,7 +3078,12 @@ fn main() {
     glib::spawn_future_local(logind::run_resume_watch(idle.clone()));
 
     // Follow the power source, as gnome-settings-daemon does through UPower.
-    glib::spawn_future_local(power_source::run(idle));
+    glib::spawn_future_local(power_source::run(idle.clone()));
+
+    // Follow whether the session is the active one on its seat, as
+    // gnome-settings-daemon does through logind: a session in the
+    // background arms no idle action.
+    glib::spawn_future_local(active_session::run(idle));
 
     // The keyboard backlight on the session bus, which
     // gnome-settings-daemon's power plugin provides in the X11 session.
