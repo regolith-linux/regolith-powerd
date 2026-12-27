@@ -10,6 +10,10 @@ use std::{
     path::PathBuf,
     process::Command,
     rc::Rc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 use zbus::export::futures_util::future;
@@ -208,6 +212,9 @@ struct Manager {
     lockdown_settings: LockdownSettings,
     idle: IdleState,
     recv_reload_event: async_channel::Receiver<()>,
+    /// When `org.gnome.ScreenSaver` last started the idle count over, which
+    /// a failed swayidle restart takes back (see [`SWAYIDLE_SINCE_RESET`])
+    idle_reset_at: Arc<AtomicU64>,
 }
 
 #[gen_settings(
@@ -242,7 +249,7 @@ pub struct LockdownSettings;
 const LOCK_ON_SUSPEND_KEY: &str = "ubuntu-lock-on-suspend";
 
 impl Manager {
-    pub fn new(session_settings: Rc<SessionSettings>) -> Self {
+    pub fn new(session_settings: Rc<SessionSettings>, idle_reset_at: Arc<AtomicU64>) -> Self {
         let (send_reload_event, recv_reload_event) = async_channel::bounded(1);
         Self {
             session_settings,
@@ -251,6 +258,7 @@ impl Manager {
             lockdown_settings: LockdownSettings::new(),
             idle: IdleState::new(send_reload_event),
             recv_reload_event,
+            idle_reset_at,
         }
     }
 
@@ -454,7 +462,12 @@ impl Manager {
                         g_log!(glib::LogLevel::Info, "Swayidle Reloaded")
                     }
                     Ok(false) => {}
-                    Err(e) => g_log!(glib::LogLevel::Warning, "Cannot reload swayidle: {e}"),
+                    Err(e) => {
+                        g_log!(glib::LogLevel::Warning, "Cannot reload swayidle: {e}");
+                        // The swayidle that runs on, if any, is no longer
+                        // waiting to be replaced (see [`SWAYIDLE_SINCE_RESET`]).
+                        self.idle_reset_at.store(0, Ordering::SeqCst);
+                    }
                 }
                 let sleep_timeout = self.sleep_timeout_in_use();
                 let sleep_config = |id| {
@@ -844,8 +857,13 @@ fn idle_timeouts(settings: &IdleSettings, lock_screen: &str) -> Vec<Vec<String>>
     // [`Manager::get_sleep_swayidle_commands`]). In the background, as
     // gnome-session tells it, nothing runs at all; a session that logind
     // tells is in the background gets none of these timeouts in the first
-    // place (see [`swayidle_commands`]).
-    let usual_idle = [SESSION_IN_FOREGROUND, IDLE_NOT_INHIBITED];
+    // place (see [`swayidle_commands`]). A swayidle that is being restarted
+    // to start the idle count over leaves them out too.
+    let usual_idle = [
+        SESSION_IN_FOREGROUND,
+        IDLE_NOT_INHIBITED,
+        SWAYIDLE_SINCE_RESET,
+    ];
 
     if let Some(dim_timeout_sec) = times.dim {
         // Dim through org.gnome.Shell.Brightness (see [`brightness`]), which
@@ -863,9 +881,9 @@ fn idle_timeouts(settings: &IdleSettings, lock_screen: &str) -> Vec<Vec<String>>
     if let Some(display_off_timeout_sec) = times.blank {
         let mut blank = Manager::get_timeout_cmd(
             display_off_timeout_sec,
-            &only_if(&usual_idle, &idle_off_cmd()),
+            &only_if(&usual_idle, &idle_blank_cmd()),
         );
-        blank.append(&mut Manager::get_resume_cmd(&idle_on_cmd()));
+        blank.append(&mut Manager::get_resume_cmd(&idle_unblank_cmd()));
         commands.push(blank);
 
         // Locked lock-delay seconds after display off
@@ -919,19 +937,48 @@ fn idle_on_cmd() -> String {
     format!("{DISPLAY_ON}; {}", keyboard::idle_command("Restore"))
 }
 
+/// The idle blank as swayidle runs it: `org.gnome.ScreenSaver` learns that
+/// the outputs go off, which makes the screen saver active (see
+/// [`screensaver`]), then [`idle_off_cmd`]. In this order, outputs that are
+/// seen off always count as blanked, so `SetActive(false)` or
+/// `SimulateUserActivity` right after turns them back on. One that comes in
+/// between finds them still on; it restarts swayidle, which then runs this
+/// timeout's resume command.
+fn idle_blank_cmd() -> String {
+    format!(
+        "{}; {}",
+        screensaver::idle_command("Blanked"),
+        idle_off_cmd()
+    )
+}
+
+/// What undoes the idle blank in swayidle: [`idle_on_cmd`], then
+/// `org.gnome.ScreenSaver` learns that the outputs are back.
+fn idle_unblank_cmd() -> String {
+    format!(
+        "{}; {}",
+        idle_on_cmd(),
+        screensaver::idle_command("Unblanked")
+    )
+}
+
 #[cfg(test)]
 mod swayidle_config_tests {
     use super::{
-        blank_while_locked_commands, guarded_sleep_cmd, guarded_warning_cmd, idle_dim_cmd,
-        idle_off_cmd, idle_on_cmd, idle_restore_cmd, only_if, swayidle, swayidle_commands,
-        IdleContext, IdleSettings, LockTriggers, Manager, SleepInactiveAcType,
-        SleepInactiveBatteryType, SleepTimeout, DISPLAY_OFF, DISPLAY_ON, IDLE_MARK,
-        IDLE_NOT_INHIBITED, JUST_LOCKED_BLANK_SECS, LOCKED_BLANK_SECS, LOCKER, LOCK_WAIT,
-        SESSION_IN_FOREGROUND, SLEEP_DUE_MARK, WARNING_DUE_MARK,
+        blank_while_locked_commands, guarded_sleep_cmd, guarded_warning_cmd, idle_blank_cmd,
+        idle_dim_cmd, idle_off_cmd, idle_on_cmd, idle_restore_cmd, idle_unblank_cmd, only_if,
+        swayidle, swayidle_commands, IdleContext, IdleSettings, LockTriggers, Manager,
+        SleepInactiveAcType, SleepInactiveBatteryType, SleepTimeout, DISPLAY_OFF, DISPLAY_ON,
+        IDLE_MARK, IDLE_NOT_INHIBITED, JUST_LOCKED_BLANK_SECS, LOCKED_BLANK_SECS, LOCKER,
+        LOCK_WAIT, SESSION_IN_FOREGROUND, SLEEP_DUE_MARK, SWAYIDLE_SINCE_RESET, WARNING_DUE_MARK,
     };
 
     /// What the usual idle actions are guarded with.
-    const USUAL_IDLE: [&str; 2] = [SESSION_IN_FOREGROUND, IDLE_NOT_INHIBITED];
+    const USUAL_IDLE: [&str; 3] = [
+        SESSION_IN_FOREGROUND,
+        IDLE_NOT_INHIBITED,
+        SWAYIDLE_SINCE_RESET,
+    ];
 
     /// GNOME's defaults, on AC.
     fn defaults() -> IdleSettings {
@@ -992,8 +1039,8 @@ mod swayidle_config_tests {
         names.extend([
             (only_if(&USUAL_IDLE, &idle_dim_cmd()), "<dim>".to_string()),
             (idle_restore_cmd(), "<restore>".into()),
-            (only_if(&USUAL_IDLE, &idle_off_cmd()), "<idle off>".into()),
-            (idle_on_cmd(), "<idle on>".into()),
+            (only_if(&USUAL_IDLE, &idle_blank_cmd()), "<idle off>".into()),
+            (idle_unblank_cmd(), "<idle on>".into()),
             (only_if(&USUAL_IDLE, &lock), "<idle lock>".into()),
             (just_locked[2].clone(), "<blank if just locked>".into()),
             (locked[2].clone(), "<blank if locked>".into()),
@@ -1638,9 +1685,10 @@ const DISPLAY_ON: &str = "swaymsg output '*' dpms on";
 fn wake_cmd() -> String {
     format!(
         "{}; rm -f \"{LOCKED_BLANK_MARK}\" {IDLE_MARK} {SLEEP_DUE_MARK} {WARNING_DUE_MARK} \
-         \"{SLEEP_HELD_UNTIL}\"; {DISPLAY_ON}; {}",
+         \"{SLEEP_HELD_UNTIL}\"; {DISPLAY_ON}; {}; {}",
         brightness::idle_dim_command(false),
-        keyboard::idle_command("Restore")
+        keyboard::idle_command("Restore"),
+        screensaver::idle_command("Unblanked")
     )
 }
 
@@ -1715,6 +1763,21 @@ const LOGOUT_NOT_INHIBITED: &str = not_inhibited!(1);
 fn suspends(action: &str) -> bool {
     matches!(action, "systemctl suspend" | "systemctl hibernate")
 }
+
+/// Shell test: the swayidle that runs the command, the shell's parent (it
+/// runs with `-w`, so it starts the shell itself), started no earlier than
+/// the last time `SetActive(false)` or `SimulateUserActivity` started the
+/// idle count over on an unlocked screen. One started before then is being
+/// restarted for it, and its timeouts count from before it: until it is
+/// gone, they must not dim, blank or lock. `org.gnome.ScreenSaver` answers
+/// from its memory, given the swayidle's start time (clock ticks since
+/// boot, from /proc), so a reset is seen as soon as the call that made it
+/// returns. Without an answer the command runs, as before.
+const SWAYIDLE_SINCE_RESET: &str = concat!(
+    "{ s=$(sed 's/.*) //' /proc/$PPID/stat 2>/dev/null | cut -d' ' -f20); ",
+    "[ \"$(timeout 2 busctl --user call org.gnome.ScreenSaver /org/regolith/powerd/ScreenSaverIdle ",
+    "org.regolith.powerd.ScreenSaverIdle Current t \"${s:-0}\" 2>/dev/null)\" != \"b false\" ]; }"
+);
 
 /// What holds the sleep-inactive `action` back, as shell tests: a session
 /// in the background, an idle inhibitor (locked or not), with `held` the
@@ -2061,6 +2124,57 @@ mod session_guard_tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The shell's parent here is this test process, standing in for
+    /// swayidle: its start time goes to `org.gnome.ScreenSaver`, whose answer
+    /// decides; without an answer the command runs.
+    #[test]
+    fn a_swayidle_from_before_the_idle_reset_does_nothing() {
+        use super::SWAYIDLE_SINCE_RESET;
+        let dir = std::env::temp_dir().join(format!(
+            "regolith-powerd-test-{}-idle-reset",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let stat = fs::read_to_string("/proc/self/stat").unwrap();
+        let after_comm = stat.rsplit_once(") ").unwrap().1;
+        let started: u64 = after_comm.split(' ').nth(19).unwrap().parse().unwrap();
+        // A stand-in busctl that logs its arguments and answers $ANSWER
+        // (nothing: the service is not there).
+        fs::write(
+            dir.join("busctl"),
+            "#!/bin/sh\necho \"$*\" >> \"$LOG\"\n\
+             [ -n \"$ANSWER\" ] || exit 1\necho \"$ANSWER\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(dir.join("busctl"), fs::Permissions::from_mode(0o755)).unwrap();
+        let log = dir.join("calls");
+        let runs = |answer: &str| {
+            let _ = fs::remove_file(&log);
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(only_if(&[SWAYIDLE_SINCE_RESET], "echo ran"))
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+                .env("ANSWER", answer)
+                .env("LOG", &log)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                fs::read_to_string(&log).unwrap(),
+                format!(
+                    "--user call org.gnome.ScreenSaver /org/regolith/powerd/ScreenSaverIdle \
+                     org.regolith.powerd.ScreenSaverIdle Current t {started}\n"
+                )
+            );
+            String::from_utf8_lossy(&output.stdout).trim() == "ran"
+        };
+        assert!(runs("b true"));
+        assert!(!runs("b false"));
+        assert!(runs(""));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn guarded_commands_stay_single_lines() {
         let cmd = only_if(&[SESSION_IN_FOREGROUND, IDLE_NOT_INHIBITED], "true");
@@ -2309,13 +2423,35 @@ fn blank_while_locked_commands() -> Vec<Vec<String>> {
     .map(|(timeout, locked_for_at_most)| {
         let mut command =
             Manager::get_timeout_cmd(timeout, &blank_while_locked_cmd(locked_for_at_most));
-        command.append(&mut Manager::get_resume_cmd(&format!(
-            "if [ -e \"{LOCKED_BLANK_MARK}\" ]; then rm -f \"{LOCKED_BLANK_MARK}\"; {DISPLAY_ON}; {}; fi",
-            keyboard::idle_command("Restore")
-        )));
+        command.append(&mut Manager::get_resume_cmd(&locked_unblank_cmd()));
         command
     })
     .collect()
+}
+
+/// Shell command that turns the outputs back on if
+/// [`blank_while_locked_commands`] turned them off, and only then.
+fn locked_unblank_cmd() -> String {
+    format!(
+        "if [ -e \"{LOCKED_BLANK_MARK}\" ]; then rm -f \"{LOCKED_BLANK_MARK}\"; {DISPLAY_ON}; {}; fi",
+        keyboard::idle_command("Restore")
+    )
+}
+
+/// Shell command for `SetActive(false)` and `SimulateUserActivity` (see
+/// [`screensaver`]), except when they undo the screen saver's own blank on
+/// an unlocked screen: the outputs come back on whatever turned them off, as
+/// input would bring them back, and the mark of
+/// [`blank_while_locked_commands`] goes. Nothing else is sure to turn them
+/// on: on a locked screen swayidle isn't restarted, and on an unlocked one
+/// its restart runs a resume only for a timeout that fired. It doesn't
+/// depend on the mark, which is made only after the outputs are off: a call
+/// that comes in between would otherwise leave them off.
+fn forced_wake_cmd() -> String {
+    format!(
+        "rm -f \"{LOCKED_BLANK_MARK}\"; {DISPLAY_ON}; {}",
+        keyboard::idle_command("Restore")
+    )
 }
 
 /// Shell command that turns the outputs off if the screen is locked and,
@@ -2464,6 +2600,33 @@ mod blank_while_locked_tests {
             assert_eq!(run(&dir, cmd, None, true), none);
             assert_eq!(run(&dir, resume, None, true), none);
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A wake request turns the outputs on whether or not the lock-screen
+    /// blank has left its mark yet, and takes the mark; also once the screen
+    /// was unlocked with no input since that blank.
+    #[test]
+    fn a_wake_does_not_wait_for_the_mark() {
+        use super::forced_wake_cmd;
+        let dir = std::env::temp_dir().join(format!(
+            "regolith-powerd-test-{}-locked-wake",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let on = ["output * dpms on", "keyboard Restore"];
+        let mark = dir.join("regolith-powerd-locked-blank");
+        // Turned off, mark not made yet
+        assert_eq!(run(&dir, &forced_wake_cmd(), Some(5), false), on);
+        // Mark made
+        fs::write(&mark, "").unwrap();
+        assert_eq!(run(&dir, &forced_wake_cmd(), Some(5), false), on);
+        assert!(!mark.exists());
+        // Unlocked since, the mark still there
+        fs::write(&mark, "").unwrap();
+        assert_eq!(run(&dir, &forced_wake_cmd(), None, false), on);
+        assert!(!mark.exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -3021,7 +3184,9 @@ fn main() {
     // the X11 session. It runs in a thread of its own, and tells the session
     // inhibition bridge when the screen locks and unlocks.
     let (lock_watch, lock_changes) = screensaver::LockWatch::new();
-    screensaver::start(lock_watch.clone());
+    let (idle_reset, idle_resets) = async_channel::unbounded();
+    let idle_reset_at = Arc::new(AtomicU64::new(0));
+    screensaver::start(lock_watch.clone(), idle_reset, idle_reset_at.clone());
 
     // The idle monitor that gnome-session's presence and other GNOME
     // components ask for idle time, which gnome-flashback provides in the
@@ -3044,7 +3209,7 @@ fn main() {
     let _automount = automount::start();
 
     let session_settings = Rc::new(SessionSettings::new());
-    let manager = Manager::new(session_settings.clone());
+    let manager = Manager::new(session_settings.clone(), idle_reset_at);
     let idle = manager.idle_state();
 
     // Take over power-key and lid-switch handling from logind for the
@@ -3076,6 +3241,17 @@ fn main() {
     // Start the idle period of the sleep-inactive action over when the
     // system resumes.
     glib::spawn_future_local(logind::run_resume_watch(idle.clone()));
+
+    // SetActive(false) and SimulateUserActivity on org.gnome.ScreenSaver
+    // start the idle count over. sway's idle timers only start over on
+    // input, so both swayidles are restarted: new ones count the whole idle
+    // time again, the sleep-inactive action's included.
+    let reset = idle.clone();
+    glib::spawn_future_local(async move {
+        while idle_resets.recv().await.is_ok() {
+            reset.request_restart();
+        }
+    });
 
     // Follow the power source, as gnome-settings-daemon does through UPower.
     glib::spawn_future_local(power_source::run(idle.clone()));
