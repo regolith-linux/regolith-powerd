@@ -1,3 +1,62 @@
+regolith-powerd (0.11.0) jammy; urgency=medium
+
+  [ rego-port-bot ]
+  * feat: ask through the end-session dialog when the power button is set to Power Off
+  * feat: provide org.gnome.Mutter.IdleMonitor in the sway session
+  * fix: keep logind's inhibitor locks out of swayidle
+  * test: check that a session inhibitor lock let go is not held by a child
+  * fix: honour GNOME idle inhibitors only on an unlocked screen in front
+  * feat: let the end-session prompt be answered from the keyboard
+  * feat: be the sway session's GeoClue location agent
+  * fix: don't take an idle inhibitor appearing for input on sway 1.8 to 1.10
+  * fix: run swayidle as a systemd user unit that starts it again
+  * chore: fix the clippy warnings already on master
+  * fix: keep the idle monitor through sway restarts and watch every seat
+  * feat: dim and follow the light sensor through org.gnome.Shell.Brightness
+  * feat: remember a power profile for AC and one for battery
+  * feat: warn when a wireless device's battery runs low
+  * feat: warn when the UPS starts discharging
+  * fix: don't send a refused device warning at a level that never warns
+  * fix: act on every warning level of the display device, in order
+  * fix: show the battery warning again when the notification service restarts
+  * fix: show a battery warning as soon as a notification service appears
+  * fix: treat a negative UPS time as unknown in the discharging warning
+  * fix: act on a device's levels before its removal, in order
+  * fix: keep a device's serial apart from another device's path
+  * fix: close a notification only through the instance that showed it
+  * fix: never replace or close a notification that died during a call
+  * fix: don't hold up other warnings while the notification server answers
+  * fix: don't count a device warning answered too late as announced
+  * fix: show a device warning again on a new notification service once
+  * fix: keep working without sway and after sway restarts
+  * feat: serve the keyboard backlight and dim it with the screen in sway
+  * feat: set the backlight through logind and read it from sysfs
+  * fix(tests): release the fake daemons' names before restarting them
+  * refactor: run the GeoClue agent as its own unit
+  * test(geoclue-agent): don't block on a call the agent's connection drops
+  * build(fedora): package regolith-geoclue-agent and enable it as Debian does
+
+  [ Joseph Moon ]
+  * fedora: add generated Makefile with DESTDIR-aware install targets
+  * fedora: add generated RPM spec and COPR build entry point
+  * fedora: build with Packit (PR checks, unstable on push, testing on release)
+
+  [ Carlos Fernandez ]
+  * fix: follow only this session's lock screen, not every lock screen of the user
+  * fedora: regenerate packaging with the updated generator
+  * fix: build again: the start-up lock check looks at this session's display
+  * fix: decide the power key like the GNOME X11 session, at every press
+  * fix: pass the session display to the start-up lock screen check
+  * feat: dim and restore the backlight with brightnessctl when it is installed
+  * fedora: powerd requires gnome-settings-daemon and trawlcat, recommends gtklock
+  * feat: warn before an automatic suspend, hibernation or logout in the sway session
+  * fix: suspend, power off and dim on idle only from the active session
+
+  [ joemoongit ]
+  * fedora: regenerate packaging for the upstream changes merged above
+
+ -- Regolith Linux <regolith.linux@gmail.com>  Wed, 30 Dec 2026 08:39:18 -0800
+
 regolith-powerd (0.10.0) jammy; urgency=medium
 
   [ rego-port-bot ]
